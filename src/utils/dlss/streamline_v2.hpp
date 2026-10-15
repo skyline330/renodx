@@ -293,9 +293,6 @@ extern "C" sl::Result Hooked_slUpgradeInterface(void** baseInterface) {
 }
 
 extern "C" decltype(&CreateDXGIFactory) Real_CreateDXGIFactory = nullptr;
-extern "C" HRESULT Hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
-  return Real_CreateDXGIFactory(riid, ppFactory);
-}
 
 static thread_local bool is_streamline_device = false;
 
@@ -627,9 +624,6 @@ extern "C" HRESULT Hooked_D3D12GetInterface(REFCLSID rclsid, REFIID riid, void**
 }
 
 extern "C" decltype(&CreateDXGIFactory1) Real_CreateDXGIFactory1 = nullptr;
-extern "C" HRESULT Hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
-  return Real_CreateDXGIFactory1(riid, ppFactory);
-}
 
 static decltype(&CreateDXGIFactory2) Real_CreateDXGIFactory2 = nullptr;
 SL_API HRESULT Hooked_CreateDXGIFactory2(UINT flags, REFIID riid, void** ppFactory) {
@@ -703,6 +697,16 @@ SL_API HRESULT Hooked_CreateDXGIFactory2(UINT flags, REFIID riid, void** ppFacto
   *ppFactory = reshade_factory;
 
   return ret;
+}
+
+// Older entry points must also keep ReShade's factory in front of Streamline's. Passing them straight to
+// Streamline lets it build a proxy over ReShade's factory, which hands ReShade unwrapped command queues.
+extern "C" HRESULT Hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
+  return Hooked_CreateDXGIFactory2(0, riid, ppFactory);
+}
+
+extern "C" HRESULT Hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
+  return Hooked_CreateDXGIFactory2(0, riid, ppFactory);
 }
 
 // slGetNativeInterface
