@@ -41,6 +41,8 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 };
 
 ShaderInjectData shader_injection;
+// Fixed size: see shared.h.
+static_assert(sizeof(ShaderInjectData) == 33 * sizeof(float));
 
 float current_settings_mode = 0;
 
@@ -800,6 +802,18 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "FxChromaticAberration",
+        .binding = &shader_injection.custom_chromatic_aberration,
+        .default_value = 100.f,
+        .label = "Chromatic Aberration",
+        .section = "Effects",
+        .tooltip = "Adjusts chromatic aberration strength."
+                   "\n0 = Off"
+                   "\n100 = Vanilla",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.01f; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "FxRCASAmount",
         .binding = &shader_injection.custom_rcas,
         .default_value = 0.f,
@@ -972,6 +986,7 @@ void OnPresetOff() {
       {"ColorGradeBlowout", 0.f},
       {"ColorGradeFlare", 0.f},
       {"FxVignette", 50.f},
+      {"FxChromaticAberration", 100.f},
       {"FxBloom", 50.f},
       {"FxRCASAmount", 0.f},
       {"FxGrainStrength", 0.f},
@@ -988,6 +1003,7 @@ void OnPresetHdrLook() {
       {"ColorGradeSaturation", 60.f},
       {"ColorGradeBlowout", 25.f},
       {"FxVignette", 50.f},
+      {"FxChromaticAberration", 100.f},
       {"FxBloom", 25.f},
       {"FxGrainStrength", 25.f},
   });

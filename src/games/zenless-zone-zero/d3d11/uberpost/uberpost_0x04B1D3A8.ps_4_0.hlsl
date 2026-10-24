@@ -115,7 +115,7 @@ void main(
     r6.xyzw = t5.Sample(s4_s, r3.xy).xyzw;
     r5.xyz = r6.yyy * r5.xyz;
   }
-  r1.x = cmp(0.5 < cb1[24].w);
+  r1.x = cmp(0.5 < cb1[24].w && CUSTOM_CHROMATIC_ABERRATION > 0);
   if (r1.x != 0) {
     r3.xy = v1.xy * float2(2, 2) + float2(-1, -1);
     r4.zw = float2(-0.5, -0.5) + cb1[24].xy;
@@ -136,7 +136,7 @@ void main(
     r1.x = cb1[24].z * r1.x;
     r1.x = exp2(r1.x);
     r3.xy = r3.xy * r1.xx;
-    r3.xy = r3.xy * r4.zz;
+    r3.xy = r3.xy * r4.zz * CUSTOM_CHROMATIC_ABERRATION;
     r4.zw = v1.xy + r2.xy;
     r4.zw = r1.yy * r4.xy + r4.zw;
     r4.zw = r3.xy * cb1[25].ww + r4.zw;

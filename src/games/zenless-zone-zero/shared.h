@@ -4,7 +4,7 @@
 #define RENODX_PEAK_WHITE_NITS                 shader_injection.peak_white_nits
 #define RENODX_DIFFUSE_WHITE_NITS              shader_injection.diffuse_white_nits
 #define RENODX_GRAPHICS_WHITE_NITS             shader_injection.graphics_white_nits
-#define RENODX_COLOR_GRADE_STRENGTH            1.f  // shader_injection.color_grade_strength
+#define RENODX_COLOR_GRADE_STRENGTH            1.f
 #define RENODX_COLOR_GRADE_LUT_STRENGTH        shader_injection.color_grade_lut_strength
 #define RENODX_COLOR_GRADE_LUT_SCALING         shader_injection.color_grade_lut_scaling
 #define RENODX_TONE_MAP_TYPE                   shader_injection.tone_map_type
@@ -41,22 +41,25 @@
 #define RENODX_TONE_MAP_TYPE_RENODRT   3.f
 #define RENODX_TONE_MAP_TYPE_PSYCHOV17 4.f
 
-#define CUSTOM_BLOOM              shader_injection.custom_bloom
-#define CUSTOM_VIGNETTE           shader_injection.custom_vignette
-#define CUSTOM_FILM_GRAIN         shader_injection.custom_film_grain
-#define CUSTOM_RANDOM             shader_injection.custom_random
-#define CUSTOM_RCAS               shader_injection.custom_rcas
-#define RENODX_VIDEO_NITS         shader_injection.tone_map_video_nits
-#define RENODX_TONE_MAP_HDR_VIDEO shader_injection.tone_map_hdr_video
-#define CUSTOM_HIDE_UI            shader_injection.custom_hide_ui
+#define CUSTOM_BLOOM                shader_injection.custom_bloom
+#define CUSTOM_VIGNETTE             shader_injection.custom_vignette
+#define CUSTOM_FILM_GRAIN           shader_injection.custom_film_grain
+#define CUSTOM_RANDOM               shader_injection.custom_random
+#define CUSTOM_RCAS                 shader_injection.custom_rcas
+#define RENODX_VIDEO_NITS           shader_injection.tone_map_video_nits
+#define RENODX_TONE_MAP_HDR_VIDEO   shader_injection.tone_map_hdr_video
+#define CUSTOM_HIDE_UI              shader_injection.custom_hide_ui
+#define CUSTOM_CHROMATIC_ABERRATION shader_injection.custom_chromatic_aberration
 
 // Must be 32bit aligned
 // Should be 4x32
+// The size sets the root constant count RenoDX injects into the game's D3D12 root signatures; changing it
+// invalidates the game's precompiled pipelines (enforced in addon.cpp).
 struct ShaderInjectData {
   float peak_white_nits;
   float diffuse_white_nits;
   float graphics_white_nits;
-  float color_grade_strength;
+  float custom_chromatic_aberration;
   float tone_map_type;
   float tone_map_exposure;
   float tone_map_highlights;

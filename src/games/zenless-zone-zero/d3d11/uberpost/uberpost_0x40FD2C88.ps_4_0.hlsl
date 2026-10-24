@@ -169,7 +169,7 @@ void main(
     r5.xyzw = float4(0, 0, 0, 0);
     r2.xy = float2(0, 0);
   }
-  r2.z = cmp(0.5 < cb1[24].w);
+  r2.z = cmp(0.5 < cb1[24].w && CUSTOM_CHROMATIC_ABERRATION > 0);
   if (r2.z != 0) {
     r2.zw = float2(-0.5, -0.5) + cb1[24].xy;
     r2.zw = -r2.zw + r0.yz;
@@ -189,7 +189,7 @@ void main(
     r4.x = cb1[24].z * r4.x;
     r4.x = exp2(r4.x);
     r2.zw = r4.xx * r2.zw;
-    r2.zw = r2.zw * r6.xx;
+    r2.zw = r2.zw * r6.xx * CUSTOM_CHROMATIC_ABERRATION;
     r6.xy = v1.xy + r5.xy;
     r6.xy = r2.zw * cb1[25].ww + r6.xy;
     r6.xyzw = t0.Sample(s0_s, r6.xy).xyzw;

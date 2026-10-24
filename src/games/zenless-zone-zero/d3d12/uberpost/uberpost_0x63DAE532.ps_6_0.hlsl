@@ -347,7 +347,7 @@ float4 main(
   _211 = (_64 + TEXCOORD.x) + (_100 * _90);
   _212 = (_65 + TEXCOORD.y) + _106;
   _213 = t0.SampleBias(s0, float2(_58, _59), (Globals_976), int2(0, 0));
-  if (UberPostBaseCBuffer_384.w > 0.5f) {
+  if (UberPostBaseCBuffer_384.w > 0.5f && CUSTOM_CHROMATIC_ABERRATION > 0.f) {
     _221 = ((TEXCOORD.x * 2.0f) - UberPostBaseCBuffer_384.x) + -0.5f;
     _223 = ((TEXCOORD.y * 2.0f) - UberPostBaseCBuffer_384.y) + -0.5f;
     _227 = dot(float2(_221, _223), float2(_221, _223)) * -0.3333333432674408f;
@@ -356,8 +356,8 @@ float4 main(
     _233 = rsqrt(dot(float3(_229, _231, 9.999999747378752e-05f), float3(_229, _231, 9.999999747378752e-05f)));
     _240 = UberPostBaseCBuffer_192.z * 0.9428090453147888f;
     _245 = exp2(log2(sqrt((_229 * _229) + (_231 * _231)) / _240) * UberPostBaseCBuffer_384.z);
-    _247 = ((_229 * _233) * _240) * _245;
-    _249 = ((_231 * _233) * _240) * _245;
+    _247 = ((_229 * _233) * _240) * _245 * CUSTOM_CHROMATIC_ABERRATION;
+    _249 = ((_231 * _233) * _240) * _245 * CUSTOM_CHROMATIC_ABERRATION;
     _256 = t0.SampleBias(s0, float2((_203 + (_247 * UberPostBaseCBuffer_400.w)), (_204 + (_249 * UberPostBaseCBuffer_400.w))), (Globals_976), int2(0, 0));
     _264 = t0.SampleBias(s0, float2((_207 + (UberPostBaseCBuffer_416.w * _247)), (_208 + (UberPostBaseCBuffer_416.w * _249))), (Globals_976), int2(0, 0));
     _272 = t0.SampleBias(s0, float2((_211 + (UberPostBaseCBuffer_432.w * _247)), (_212 + (UberPostBaseCBuffer_432.w * _249))), (Globals_976), int2(0, 0));

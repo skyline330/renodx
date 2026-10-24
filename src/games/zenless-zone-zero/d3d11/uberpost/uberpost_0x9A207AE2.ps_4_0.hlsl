@@ -95,7 +95,7 @@ void main(
     r2.xyzw = float4(0, 0, 0, 0);
     r0.zw = float2(0, 0);
   }
-  r1.x = cmp(0.5 < cb1[24].w);
+  r1.x = cmp(0.5 < cb1[24].w && CUSTOM_CHROMATIC_ABERRATION > 0);
   if (r1.x != 0) {
     r1.xy = v1.xy * float2(2, 2) + float2(-1, -1);
     r3.xy = float2(-0.5, -0.5) + cb1[24].xy;
@@ -116,7 +116,7 @@ void main(
     r3.x = cb1[24].z * r3.x;
     r3.x = exp2(r3.x);
     r1.xy = r3.xx * r1.xy;
-    r1.xy = r1.xy * r3.yy;
+    r1.xy = r1.xy * r3.yy * CUSTOM_CHROMATIC_ABERRATION;
     r3.xy = v1.xy + r2.xy;
     r3.xy = r1.xy * cb1[25].ww + r3.xy;
     if (r0.x != 0) {
