@@ -972,10 +972,7 @@ void OnPresetOff() {
       {"ToneMapUINits", 203.f},
       {"GammaCorrection", 0.f},
       {"ToneMapHueProcessor", 0.f},
-      {"ToneMapHueCorrection", 0.f},
-      {"ToneMapHueShift", 0.f},
       {"ToneMapWhiteClip", 1.f},
-      {"ToneMapSdrGamutCompression", 0.f},
       {"ColorGradeExposure", 1.f},
       {"ColorGradeHighlights", 50.f},
       {"ColorGradeShadows", 50.f},
@@ -985,11 +982,12 @@ void OnPresetOff() {
       {"ColorGradeHighlightSaturation", 50.f},
       {"ColorGradeBlowout", 0.f},
       {"ColorGradeFlare", 0.f},
-      {"FxVignette", 50.f},
+      {"FxVignetteStrength", 50.f},
       {"FxChromaticAberration", 100.f},
-      {"FxBloom", 50.f},
+      {"FxBloomIntensity", 50.f},
       {"FxRCASAmount", 0.f},
-      {"FxGrainStrength", 0.f},
+      {"FxFilmGrainAmount", 0.f},
+      {"HideUI", 0.f},
   });
 }
 
@@ -1002,10 +1000,10 @@ void OnPresetHdrLook() {
       {"ColorGradeContrast", 60.f},
       {"ColorGradeSaturation", 60.f},
       {"ColorGradeBlowout", 25.f},
-      {"FxVignette", 50.f},
+      {"FxVignetteStrength", 50.f},
       {"FxChromaticAberration", 100.f},
-      {"FxBloom", 25.f},
-      {"FxGrainStrength", 25.f},
+      {"FxBloomIntensity", 25.f},
+      {"FxFilmGrainAmount", 25.f},
   });
 }
 
