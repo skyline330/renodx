@@ -251,6 +251,30 @@ float3 ProcessBloom(float3 color) {
   return color;
 }
 
+// Unity UI-Default (DX12 0x72D50EDB, DX11 0x7AA70E89), premultiplied.
+// Only bound while "Remove Black Bars" is on (on_replace). The pillarbox bars on wider-than-16:9 screens are opaque
+// near-black quads (vertex color ~1/255) drawn with the 4x4 white texture entirely outside the 16:9 UI area; those
+// are discarded, everything else is vanilla. Menus and dialogue use the same quads inside or across the 16:9 area, so
+// the quad's horizontal extent (from its 0..1 UVs) decides, not the pixel position.
+// color = (texture + _TextureSampleAdd) * vertex color, as the game computes it.
+float4 UiDefaultWithoutBlackBars(float4 color, Texture2D<float4> ui_texture, float4 position, float2 texcoord) {
+  uint width, height;
+  ui_texture.GetDimensions(width, height);
+  float max_rgb = max(color.r, max(color.g, color.b));
+  float pillarbox_width = (CUSTOM_SCREEN_WIDTH - CUSTOM_SCREEN_HEIGHT * (16.f / 9.f)) * 0.5f;
+  float uv_per_pixel = ddx(texcoord.x);
+  if (pillarbox_width > 0.f && width == 4 && height == 4 && color.a >= 0.999f && max_rgb < 0.01f
+      && uv_per_pixel != 0.f) {
+    float quad_start = position.x - texcoord.x / uv_per_pixel;
+    float quad_end = quad_start + 1.f / uv_per_pixel;
+    float quad_left = min(quad_start, quad_end);
+    float quad_right = max(quad_start, quad_end);
+    if (quad_right <= pillarbox_width + 1.f || quad_left >= CUSTOM_SCREEN_WIDTH - pillarbox_width - 1.f) discard;
+  }
+
+  return float4(color.rgb * color.a, color.a);
+}
+
 float3 ApplyPsychoV17(float3 untonemapped_bt709) {
   float3 bt709_scene = untonemapped_bt709 * RENODX_TONE_MAP_EXPOSURE;
 

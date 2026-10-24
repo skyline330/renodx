@@ -50,6 +50,8 @@
 #define RENODX_TONE_MAP_HDR_VIDEO   shader_injection.tone_map_hdr_video
 #define CUSTOM_HIDE_UI              shader_injection.custom_hide_ui
 #define CUSTOM_CHROMATIC_ABERRATION shader_injection.custom_chromatic_aberration
+#define CUSTOM_SCREEN_WIDTH         shader_injection.custom_screen_width
+#define CUSTOM_SCREEN_HEIGHT        shader_injection.custom_screen_height
 
 // Must be 32bit aligned
 // Should be 4x32
@@ -80,8 +82,8 @@ struct ShaderInjectData {
 
   float color_grade_lut_strength;
   float color_grade_lut_scaling;
-  float padding1;
-  float padding2;
+  float custom_screen_width;
+  float custom_screen_height;
 
   float custom_bloom;
   float custom_rcas;

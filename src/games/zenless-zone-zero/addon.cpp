@@ -28,6 +28,7 @@
 #include "../../mods/swapchain.hpp"
 #include "../../utils/detour.hpp"
 #include "../../utils/dlss_hook.hpp"
+#include "../../utils/mutex.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/random.hpp"
 #include "../../utils/settings.hpp"
@@ -36,15 +37,18 @@
 
 namespace {
 
-renodx::mods::shader::CustomShaders custom_shaders = {
-    __ALL_CUSTOM_SHADERS,
-};
-
 ShaderInjectData shader_injection;
 // Fixed size: see shared.h.
 static_assert(sizeof(ShaderInjectData) == 33 * sizeof(float));
 
 float current_settings_mode = 0;
+float remove_black_bars = 0;
+
+// By reference, so the value is read under the lock: the overlay writes settings under it on another thread.
+bool IsEnabled(const float& setting) {
+  const std::shared_lock lock(renodx::utils::mutex::global_mutex);
+  return setting != 0.f;
+}
 
 const std::string build_date = __DATE__;
 const std::string build_time = __TIME__;
@@ -557,6 +561,17 @@ void OnDestroySwapchain(reshade::api::swapchain* old_swapchain, bool resize) {
 
 }  // namespace ffx
 
+// Unity UI-Default: replaced only to drop the pillarbox bars, so vanilla runs while the setting is off.
+bool OnBlackBarsReplace(reshade::api::command_list* cmd_list) {
+  return IsEnabled(remove_black_bars);
+}
+
+renodx::mods::shader::CustomShaders custom_shaders = {
+    CustomShaderEntryCallback(0x72D50EDB, &OnBlackBarsReplace),
+    CustomShaderEntryCallback(0x7AA70E89, &OnBlackBarsReplace),
+    __ALL_CUSTOM_SHADERS,
+};
+
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "SettingsMode",
@@ -866,6 +881,15 @@ renodx::utils::settings::Settings settings = {
                    "Only works with DLSSFG enabled, otherwise it does nothing.",
     },
     new renodx::utils::settings::Setting{
+        .key = "RemoveBlackBars",
+        .binding = &remove_black_bars,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Remove Black Bars",
+        .section = "Display Output",
+        .tooltip = "Removes the black bars on the sides of screens wider than 16:9.",
+    },
+    new renodx::utils::settings::Setting{
         .key = "SwapchainClampColorSpace",
         .binding = &shader_injection.swap_chain_clamp_color_space,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -988,6 +1012,7 @@ void OnPresetOff() {
       {"FxRCASAmount", 0.f},
       {"FxFilmGrainAmount", 0.f},
       {"HideUI", 0.f},
+      {"RemoveBlackBars", 0.f},
   });
 }
 
@@ -1022,6 +1047,14 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   if (has_early_load_entry) {
     GuardStreamlineUnwrap(swapchain->get_device()->get_native(), 0);
     GuardStreamlineUnwrap(swapchain->get_native(), 2);
+  }
+
+  // The UI shader needs the back buffer size to tell the pillarbox area from the 16:9 UI area.
+  const auto back_buffer_desc = swapchain->get_device()->get_resource_desc(swapchain->get_current_back_buffer());
+  {
+    const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+    shader_injection.custom_screen_width = static_cast<float>(back_buffer_desc.texture.width);
+    shader_injection.custom_screen_height = static_cast<float>(back_buffer_desc.texture.height);
   }
 
   if (fired_on_init_swapchain) return;
