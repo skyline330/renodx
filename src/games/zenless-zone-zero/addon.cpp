@@ -10,6 +10,7 @@
 #define RENODX_MODS_SWAPCHAIN_VERSION 2
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
@@ -44,6 +45,7 @@
 #include "../../utils/render.hpp"
 #include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
+#include "../../utils/shader.hpp"
 #include "../../utils/state.hpp"
 #include "../../utils/swapchain.hpp"
 #include "../../utils/vtable.hpp"
@@ -61,6 +63,8 @@ static_assert(sizeof(ShaderInjectData) == 33 * sizeof(float));
 
 float current_settings_mode = 0;
 float remove_black_bars = 0;
+float remove_character_fade = 0;
+float remove_character_outlines = 0;
 
 const std::string build_date = __DATE__;
 const std::string build_time = __TIME__;
@@ -678,6 +682,83 @@ bool OnBlackBarsReplace(reshade::api::command_list* cmd_list) {
   return IsEnabled(remove_black_bars);
 }
 
+// Agent shaders with the close-camera dither (d3d12/ and d3d11/characterfade/), replaced while the fade is removed.
+// Hashes of game 3.3; a game update can change them (and the outline lists below): the replacements are the decompiled
+// shaders with only the dither and dissolve discards commented out.
+constexpr std::array CHARACTER_FADE_SHADERS = {
+    0x110A2D6Au, 0x29C1AF04u, 0x4B1A80DDu, 0x8D9117FAu, 0xA6624D40u,                             // DX12
+    0x23558544u, 0x470ECFD4u, 0xC718060Au, 0xCC007A00u, 0xD21F0668u, 0xD84F4D12u, 0xF496A6E2u};  // DX11
+
+// Every outlineFragment pixel shader in the game's precompiled set (a DevKit shader dump after the in-game
+// precompilation). Agents, also in menus, draw their outlines with ExecuteIndirect; NPCs share some of these shaders
+// but draw them directly, so they keep theirs.
+constexpr std::array CHARACTER_OUTLINE_SHADERS = {
+    0x02714C65u, 0x02DE1C0Du, 0x03C7E13Bu, 0x0DA8D902u, 0x110A2D6Au, 0x129C5788u,
+    0x132479FCu, 0x17C38B56u, 0x1CDF328Fu, 0x1DF07E84u, 0x20AEE8E1u, 0x260461D7u,
+    0x28741E6Eu, 0x2A1FA64Au, 0x368488B8u, 0x3A3EA11Au, 0x42503801u, 0x43AEDE1Fu,
+    0x443DD539u, 0x456B170Au, 0x48E0E954u, 0x4AF2D126u, 0x4F9536CFu, 0x57686E23u,
+    0x5C48C2D6u, 0x5CE622F2u, 0x5F185D71u, 0x66E388A9u, 0x74C5F707u, 0x775CE3F9u,
+    0x83221C86u, 0x8CF72C19u, 0x8D11CB12u, 0x8D9117FAu, 0x91618EBCu, 0x924BC6B3u,
+    0x94C5155Bu, 0x9BA13CA1u, 0xA1264D8Au, 0xA93C61DCu, 0xA99B8B31u, 0xA9D67D49u,
+    0xA9F11D6Eu, 0xAACA0A8Cu, 0xAF5B4BE9u, 0xB21AC5FAu, 0xBB4B161Du, 0xC0882458u,
+    0xC0C5BDEBu, 0xC295C0D3u, 0xCF7532DBu, 0xD308DEF5u, 0xD3C626B9u, 0xD9CCB68Cu,
+    0xDCAF3FCFu, 0xDE1E8062u, 0xDE3B39FBu, 0xE4ADDB98u, 0xE5B40529u, 0xE8861351u,
+    0xEAD36C8Du, 0xEB13B7C3u, 0xEE274D68u, 0xF03BD54Du, 0xF3695763u, 0xFC94AE1Du};
+
+// DX11 agent outline shaders (close, distant, agent selection and live wallpaper variants of body and face); NPC
+// outlines use other shaders.
+constexpr std::array CHARACTER_OUTLINE_SHADERS_DX11 = {
+    0x32C60B5Bu, 0x342F5AB4u, 0x40DC0464u, 0x4DC51AEFu, 0x8C9B0A1Cu, 0xB2D56FEEu, 0xC718060Au, 0xD21F0668u};
+
+constexpr auto SkipOutlineDrawDx11 =
+    []<typename Context>(Context& context) -> renodx::utils::command_action::CallbackResult<Context> {
+  return {.bypass = IsEnabled(remove_character_outlines)};
+};
+
+bool OnCharacterFadeReplace(reshade::api::command_list* cmd_list) {
+  return IsEnabled(remove_character_fade);
+}
+
+// ReShade reports every D3D12 ExecuteIndirect as an unknown command, and RenoDX treats it as a dispatch while a
+// compute pipeline from an earlier dispatch is still tracked as bound. Agents are drawn with ExecuteIndirect
+// right after their skinning dispatches, so RenoDX never matches their pixel shaders: skip outlines and bind the
+// fade replacements here.
+using IndirectCommandContext = renodx::utils::command_action::CommandContext<renodx::utils::command_action::IndirectArguments>;
+
+constexpr auto OnIndirectCommand =
+    [](IndirectCommandContext& context) -> renodx::utils::command_action::CallbackResult<IndirectCommandContext> {
+  bool fade_removed = false;
+  bool outlines_removed = false;
+  {
+    const std::shared_lock lock(renodx::utils::mutex::global_mutex);
+    fade_removed = remove_character_fade != 0.f;
+    outlines_removed = remove_character_outlines != 0.f;
+  }
+  if (!fade_removed && !outlines_removed) return {};
+  if (context.arguments.command != reshade::api::indirect_command::unknown) return {};
+  auto* cmd_list = context.cmd_list;
+  renodx::utils::state::PipelineBind compute_bind = {};
+  renodx::utils::state::PipelineBind pixel_bind = {};
+  renodx::utils::state::GetBoundShaderPipeline(cmd_list, reshade::api::pipeline_stage::compute_shader, nullptr, &compute_bind);
+  const auto pipeline = renodx::utils::state::GetBoundShaderPipeline(
+      cmd_list, reshade::api::pipeline_stage::pixel_shader, nullptr, &pixel_bind);
+  // One pipeline slot per D3D12 command list: a draw only if the graphics pipeline was bound last.
+  if (pipeline.handle == 0u || pixel_bind.sequence < compute_bind.sequence) return {};
+  const uint32_t pixel_shader = renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  if (outlines_removed && std::ranges::find(CHARACTER_OUTLINE_SHADERS, pixel_shader) != CHARACTER_OUTLINE_SHADERS.end()) {
+    return {.bypass = true};
+  }
+  // Without a tracked compute pipeline RenoDX classifies the draw itself and binds the replacement.
+  if (!fade_removed || !context.arguments.unknown_command_is_dispatch) return {};
+  if (std::ranges::find(CHARACTER_FADE_SHADERS, pixel_shader) == CHARACTER_FADE_SHADERS.end()) return {};
+  renodx::utils::shader::WithReplacementPipeline(pipeline, [&](reshade::api::pipeline replacement, reshade::api::pipeline_stage stages) {
+    if (replacement.handle != 0u) {
+      cmd_list->bind_pipeline(stages, replacement);
+    }
+  });
+  return {};
+};
+
 renodx::mods::shader::CustomShaders custom_shaders = {
     {0x4990EB8E, {
                      .crc32 = 0x4990EB8E,
@@ -1048,6 +1129,24 @@ renodx::utils::settings::Settings settings = {
         .is_global = true,
     },
     new renodx::utils::settings::Setting{
+        .key = "RemoveCharacterFade",
+        .binding = &remove_character_fade,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Remove Character Fade",
+        .section = "Effects",
+        .tooltip = "Keeps characters solid when the camera gets close.",
+    },
+    new renodx::utils::settings::Setting{
+        .key = "RemoveCharacterOutlines",
+        .binding = &remove_character_outlines,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Remove Character Outlines",
+        .section = "Effects",
+        .tooltip = "Removes the outlines of playable characters, also in menus.",
+    },
+    new renodx::utils::settings::Setting{
         .key = "RemoveBlackBars",
         .binding = &remove_black_bars,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
@@ -1180,6 +1279,8 @@ void OnPresetOff() {
       {"FxFilmGrainAmount", 0.f},
       {"HideUI", 0.f},
       {"RemoveBlackBars", 0.f},
+      {"RemoveCharacterFade", 0.f},
+      {"RemoveCharacterOutlines", 0.f},
   });
 }
 
@@ -1276,6 +1377,25 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                || params[0].descriptor_table.ranges->dx_register_space != 2;
       };
 
+      // The same list decides the ExecuteIndirect workaround (OnIndirectCommand), so it isn't repeated in custom_shaders.
+      for (const uint32_t hash : CHARACTER_FADE_SHADERS) {
+        if (auto found = custom_shaders.find(hash); found != custom_shaders.end()) {
+          auto& [shader_hash, shader] = *found;
+          shader.on_replace = &OnCharacterFadeReplace;
+        }
+      }
+      for (const uint32_t hash : CHARACTER_OUTLINE_SHADERS_DX11) {
+        renodx::utils::command_action::Register(
+            SkipOutlineDrawDx11,
+            {
+                .shader_hash = hash,
+                .command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW
+                                 | renodx::utils::command_action::COMMAND_TYPE_INDIRECT,
+            });
+      }
+      renodx::utils::command_action::Register(
+          OnIndirectCommand,
+          {.shader_hash = 0u, .command_types = renodx::utils::command_action::COMMAND_TYPE_INDIRECT});
       renodx::utils::command_action::Register(
           CopySceneAfterUberpostDx11,
           {
@@ -1424,6 +1544,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::reshade_present>(OnReShadePresent);
       reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(OnReShadeOpenOverlay);
+      renodx::utils::command_action::Unregister(OnIndirectCommand);
+      renodx::utils::command_action::Unregister(SkipOutlineDrawDx11);
       renodx::utils::command_action::Unregister(CopySceneAfterUberpostDx11);
       renodx::utils::command_action::Unregister(PrepareUiLayerAtUberpost);
       renodx::utils::command_action::Unregister(PrepareUiLayerAtUpscalerCopy);
