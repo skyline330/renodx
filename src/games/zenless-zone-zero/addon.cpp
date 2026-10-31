@@ -12,12 +12,20 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include <d3d11.h>
+#include <wrl/client.h>
 
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
@@ -26,16 +34,26 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/command_action.hpp"
+#include "../../utils/data.hpp"
 #include "../../utils/dlss_hook.hpp"
+#include "../../utils/log.hpp"
 #include "../../utils/mutex.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/random.hpp"
+#include "../../utils/render.hpp"
+#include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
+#include "../../utils/state.hpp"
+#include "../../utils/swapchain.hpp"
 #include "../../utils/vtable.hpp"
+#include "./common.hpp"
 #include "./fidelityfx.hpp"
 #include "./shared.h"
 
 namespace {
+
+using zzz::IsEnabled;
 
 ShaderInjectData shader_injection;
 // Fixed size: see shared.h.
@@ -43,12 +61,6 @@ static_assert(sizeof(ShaderInjectData) == 33 * sizeof(float));
 
 float current_settings_mode = 0;
 float remove_black_bars = 0;
-
-// By reference, so the value is read under the lock: the overlay writes settings under it on another thread.
-bool IsEnabled(const float& setting) {
-  const std::shared_lock lock(renodx::utils::mutex::global_mutex);
-  return setting != 0.f;
-}
 
 const std::string build_date = __DATE__;
 const std::string build_time = __TIME__;
@@ -225,12 +237,470 @@ void OnInitStreamlineCommandQueue(reshade::api::command_queue* queue) {
   GuardStreamlineUnwrap(queue->get_native(), 1);
 }
 
+// Target size of each command list's last 0x4990EB8E draw (DLSS/FSR output copy). With frame generation, the next
+// 0xAA3651BE draw on that list into a target of that size copies the output for display.
+renodx::utils::data::ParallelFlatHashMap<reshade::api::command_list*, std::pair<uint32_t, uint32_t>, std::shared_mutex>
+    pending_upscaler_copies;
+
+// A pending upscaler copy belongs to one recording of its command list (reset_command_list, destroy_command_list).
+void ForgetPendingUpscalerCopy(reshade::api::command_list* cmd_list) {
+  pending_upscaler_copies.erase(cmd_list);
+}
+
+std::optional<std::pair<uint32_t, uint32_t>> GetSingleRenderTargetSize(reshade::api::command_list* cmd_list) {
+  const auto& render_targets = renodx::utils::swapchain::GetRenderTargets(cmd_list);
+  if (render_targets.size() != 1u || render_targets[0].handle == 0u) return std::nullopt;
+  auto* device = cmd_list->get_device();
+  const auto desc = device->get_resource_desc(device->get_resource_from_view(render_targets[0]));
+  return std::pair{desc.texture.width, desc.texture.height};
+}
+
+// With frame generation the screen shows a flipped copy of the DLSS/FSR output instead of 0x4990EB8E's result.
+// Only that copy gets RCAS and film grain; other uses of this generic blit run vanilla.
+bool OnUpscalerCopyDraw(reshade::api::command_list* cmd_list) {
+  if (const auto size = GetSingleRenderTargetSize(cmd_list); size.has_value()) {
+    pending_upscaler_copies.insert_or_assign(cmd_list, *size);
+  }
+  return true;
+}
+
+bool OnFrameGenerationCopyReplace(reshade::api::command_list* cmd_list) {
+  const auto target_size = GetSingleRenderTargetSize(cmd_list);
+  if (!target_size.has_value()) return false;
+  return pending_upscaler_copies.erase_if(cmd_list, [&](const auto& entry) {
+    const auto& [list, size] = entry;
+    return size == *target_size;
+  });
+}
+
+// The replacement stays bound after the draw, and Unity can draw with this pipeline again without rebinding it.
+// Rebind the game's pipeline (the tracked one) so later uses of the blit stay vanilla.
+void RebindGamePipeline(reshade::api::command_list* cmd_list) {
+  renodx::utils::state::PipelineBind bind = {};
+  const auto pipeline = renodx::utils::state::GetBoundShaderPipeline(
+      cmd_list, reshade::api::pipeline_stage::pixel_shader, nullptr, &bind);
+  if (pipeline.handle != 0u) {
+    cmd_list->bind_pipeline(bind.stages, pipeline);
+  }
+}
+
+reshade::api::resource_desc MakeCopyDesc(const reshade::api::resource_desc& source) {
+  return reshade::api::resource_desc(
+      source.texture.width,
+      source.texture.height,
+      1u,
+      1u,
+      source.texture.format,
+      1u,
+      reshade::api::memory_heap::gpu_only,
+      reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest);
+}
+
+// copy_resource between two resources in the given states; both return to them afterwards.
+void CopyResourceWithBarriers(
+    reshade::api::command_list* cmd_list,
+    reshade::api::resource source,
+    reshade::api::resource_usage source_state,
+    reshade::api::resource dest,
+    reshade::api::resource_usage dest_state) {
+  const reshade::api::resource resources[2] = {source, dest};
+  const reshade::api::resource_usage states[2] = {source_state, dest_state};
+  const reshade::api::resource_usage copy_states[2] = {reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest};
+  cmd_list->barrier(2u, resources, states, copy_states);
+  cmd_list->copy_resource(source, dest);
+  cmd_list->barrier(2u, resources, copy_states, states);
+}
+
+// DX12 without frame generation draws the UI straight onto the scene in the back buffer. For Hide UI and for RCAS
+// and film grain without a DLSS/FSR copy pass (TAA, SMAA, no AA), the scene is copied out once it is complete and
+// the back buffer cleared, so the UI lands in it as a separate premultiplied layer, as the game itself does with
+// frame generation. ui_composite_pixel_shader recombines both at present. Mid-frame this only adds a copy and a
+// clear, which leave the game's bindings alone.
+struct UiLayer {
+  reshade::api::resource scene = {0u};
+  reshade::api::resource_view render_target_view = {0u};
+  renodx::utils::render::RenderPass composite_pass;
+  float apply_scene_effects = 0.f;
+  bool separated = false;
+};
+
+struct UiLayerState {
+  std::shared_mutex mutex;
+  // Owns every resource below: the game's D3D12 device.
+  reshade::api::device* device = nullptr;
+  // Keyed by RenoDX's back buffer clone. Node-based on purpose: composite_pass holds &layer.apply_scene_effects.
+  std::unordered_map<uint64_t, UiLayer> layers;
+  // ZZZ has one swapchain per device; resizes recreate everything through destroy_swapchain.
+  reshade::api::resource ui_copy = {0u};
+  reshade::api::resource_desc ui_copy_desc = {};
+  // The shader injection for the composite, copied at present under the settings lock.
+  ShaderInjectData injection = {};
+  // A composite failed: no more separating until the swapchain is recreated.
+  bool failed = false;
+};
+UiLayerState ui_layers;
+
+reshade::api::resource GetCloneOrSelf(reshade::api::resource resource) {
+  renodx::utils::resource::GetResourceInfo(resource, [&](const renodx::utils::resource::ResourceInfo& info) {
+    if (!info.is_clone && info.clone.handle != 0u) {
+      resource = info.clone;
+    }
+  });
+  return resource;
+}
+
+// Null unless the back buffer is the only render target.
+reshade::api::resource GetBoundBackBufferClone(reshade::api::command_list* cmd_list) {
+  if (!renodx::utils::swapchain::HasBackBufferRenderTarget(cmd_list)) return {0u};
+  const auto& render_targets = renodx::utils::swapchain::GetRenderTargets(cmd_list);
+  if (render_targets.size() != 1u || render_targets[0].handle == 0u) return {0u};
+  return GetCloneOrSelf(cmd_list->get_device()->get_resource_from_view(render_targets[0]));
+}
+
+void DestroyUiLayers(reshade::api::device* device) {
+  const std::unique_lock lock(ui_layers.mutex);
+  if (device != ui_layers.device) return;
+  for (auto& [clone, layer] : ui_layers.layers) {
+    layer.composite_pass.DestroyAll(device);
+    device->destroy_resource_view(layer.render_target_view);
+    device->destroy_resource(layer.scene);
+  }
+  ui_layers.layers.clear();
+  if (ui_layers.ui_copy.handle != 0u) {
+    device->destroy_resource(ui_layers.ui_copy);
+    ui_layers.ui_copy = {0u};
+  }
+  ui_layers.device = nullptr;
+  ui_layers.failed = false;
+}
+
+// Before the last scene draw into the back buffer: the uberpost with TAA, SMAA or no AA (scene_needs_effects), or the
+// DLSS/FSR output copy, which applies RCAS and film grain itself. Creates everything that can fail first, then
+// separates the UI layer right after the draw.
+template <typename Context>
+renodx::utils::command_action::CallbackResult<Context> PrepareUiLayer(Context& context, bool scene_needs_effects) {
+  auto* device = context.cmd_list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d12) return {};
+  bool apply_scene_effects = false;
+  {
+    const std::shared_lock lock(renodx::utils::mutex::global_mutex);
+    apply_scene_effects = scene_needs_effects
+                          && (shader_injection.custom_rcas != 0.f || shader_injection.custom_film_grain != 0.f);
+    if (shader_injection.custom_hide_ui == 0.f && !apply_scene_effects) return {};
+  }
+  const auto clone = GetBoundBackBufferClone(context.cmd_list);
+  if (clone.handle == 0u) return {};
+  const auto clone_desc = device->get_resource_desc(clone);
+  const auto view_format = reshade::api::format_to_default_typed(clone_desc.texture.format);
+  const auto copy_desc = MakeCopyDesc(clone_desc);
+
+  const std::unique_lock lock(ui_layers.mutex);
+  if (ui_layers.failed || (ui_layers.device != nullptr && ui_layers.device != device)) return {};
+  ui_layers.device = device;
+  if (ui_layers.ui_copy.handle == 0u) {
+    if (!device->create_resource(copy_desc, nullptr, reshade::api::resource_usage::shader_resource, &ui_layers.ui_copy)) {
+      ui_layers.ui_copy = {0u};
+      return {};
+    }
+    ui_layers.ui_copy_desc = copy_desc;
+  } else if (ui_layers.ui_copy_desc.texture.width != copy_desc.texture.width
+             || ui_layers.ui_copy_desc.texture.height != copy_desc.texture.height
+             || ui_layers.ui_copy_desc.texture.format != copy_desc.texture.format) {
+    // Another back buffer size without a swapchain recreation: stay vanilla rather than replace a texture that
+    // composite passes and in-flight frames still use.
+    return {};
+  }
+  auto& layer = ui_layers.layers[clone.handle];
+  if (layer.scene.handle == 0u) {
+    if (!device->create_resource(copy_desc, nullptr, reshade::api::resource_usage::shader_resource, &layer.scene)) {
+      ui_layers.layers.erase(clone.handle);
+      return {};
+    }
+    if (!device->create_resource_view(
+            clone,
+            reshade::api::resource_usage::render_target,
+            reshade::api::resource_view_desc(view_format),
+            &layer.render_target_view)) {
+      device->destroy_resource(layer.scene);
+      ui_layers.layers.erase(clone.handle);
+      return {};
+    }
+    auto& pass = layer.composite_pass;
+    pass.render_target_slots.resources = {clone};
+    pass.render_target_slots.view_descs = {reshade::api::resource_view_desc(view_format)};
+    pass.shader_resource_slots.resources = {layer.scene, ui_layers.ui_copy};
+    pass.shader_resource_slots.view_descs = {reshade::api::resource_view_desc(view_format), reshade::api::resource_view_desc(view_format)};
+    pass.sampler_descs = {reshade::api::sampler_desc{}};
+    pass.pipeline_subobjects.vertex_shader = __swap_chain_proxy_vertex_shader_dx12;
+    pass.pipeline_subobjects.pixel_shader = __ui_composite_pixel_shader_dx12;
+    pass.push_constants[renodx::utils::render::ConstantBuffersSlots{0u, 0u}] = std::span<const float>(&layer.apply_scene_effects, 1u);
+    pass.push_constants[renodx::utils::render::ConstantBuffersSlots{13u, 50u}] = std::span<const float>(
+        reinterpret_cast<const float*>(&ui_layers.injection),
+        sizeof(ui_layers.injection) / sizeof(float));
+    pass.revert_state_after_render = false;
+    pass.use_render_pass = false;
+  }
+  layer.apply_scene_effects = (apply_scene_effects ? 1.f : 0.f);
+
+  return {
+      .post_callback = [](Context& drawn_context, const void*) {
+        const auto drawn_clone = GetBoundBackBufferClone(drawn_context.cmd_list);
+        const std::unique_lock drawn_lock(ui_layers.mutex);
+        const auto found = ui_layers.layers.find(drawn_clone.handle);
+        if (found == ui_layers.layers.end()) return;
+        auto& [clone_handle, drawn_layer] = *found;
+        auto* cmd_list = drawn_context.cmd_list;
+        CopyResourceWithBarriers(cmd_list, drawn_clone, reshade::api::resource_usage::render_target,
+                                 drawn_layer.scene, reshade::api::resource_usage::shader_resource);
+        const float transparent[4] = {0.f, 0.f, 0.f, 0.f};
+        cmd_list->clear_render_target_view(drawn_layer.render_target_view, transparent, 0u, nullptr);
+        drawn_layer.separated = true;
+      },
+  };
+}
+
+// command_action callbacks, registered for these draws only: requesting a post-draw step makes the draw replayed.
+constexpr auto PrepareUiLayerAtUberpost = [](auto& context) { return PrepareUiLayer(context, true); };
+constexpr auto PrepareUiLayerAtUpscalerCopy = [](auto& context) { return PrepareUiLayer(context, false); };
+
+// With DLSS frame generation the game composites its own UI buffer into the back buffer.
+bool OnDlssUiCompositionDraw(reshade::api::command_list* cmd_list) {
+  const auto clone = GetBoundBackBufferClone(cmd_list);
+  const std::unique_lock lock(ui_layers.mutex);
+  if (auto found = ui_layers.layers.find(clone.handle); found != ui_layers.layers.end()) {
+    auto& [clone_handle, layer] = *found;
+    layer.separated = false;
+  }
+  return true;
+}
+
+void OnPresent(
+    reshade::api::command_queue* queue,
+    reshade::api::swapchain* swapchain,
+    const reshade::api::rect* source_rect,
+    const reshade::api::rect* dest_rect,
+    uint32_t dirty_rect_count,
+    const reshade::api::rect* dirty_rects) {
+  auto* device = queue->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d12) return;
+  const auto back_buffer_clone = GetCloneOrSelf(swapchain->get_current_back_buffer());
+  ShaderInjectData injection;
+  {
+    const std::shared_lock lock(renodx::utils::mutex::global_mutex);
+    injection = shader_injection;
+  }
+
+  const std::unique_lock lock(ui_layers.mutex);
+  if (device != ui_layers.device) return;
+  const auto found = ui_layers.layers.find(back_buffer_clone.handle);
+  if (found == ui_layers.layers.end()) return;
+  auto& [clone_handle, layer] = *found;
+  if (!layer.separated) return;
+  layer.separated = false;
+  ui_layers.injection = injection;
+
+  auto* cmd_list = queue->get_immediate_command_list();
+  CopyResourceWithBarriers(cmd_list, back_buffer_clone, reshade::api::resource_usage::render_target,
+                           ui_layers.ui_copy, reshade::api::resource_usage::shader_resource);
+  if (layer.composite_pass.Render(cmd_list, queue)) {
+    // RenoDX's swapchain proxy samples the clone next without a transition (AMD showed tiles of the cleared UI layer).
+    cmd_list->barrier(back_buffer_clone, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+    cmd_list->barrier(back_buffer_clone, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
+    return;
+  }
+
+  // Show the scene rather than only the UI layer.
+  CopyResourceWithBarriers(cmd_list, layer.scene, reshade::api::resource_usage::shader_resource,
+                           back_buffer_clone, reshade::api::resource_usage::render_target);
+  ui_layers.failed = true;
+  renodx::utils::log::e("UI layer composite failed; Hide UI and RCAS/film grain without an upscaler are off until the swapchain is recreated.");
+}
+
+// DX11 draws the UI into the uberpost's render target, which the final blit (0x20133A8B) copies to the back buffer
+// and where RCAS and film grain are applied. For Hide UI the scene is copied right after the uberpost, and the blit
+// samples that copy. Menus render their 3D scene into another target, so their blit keeps the UI.
+struct Dx11SceneCopy {
+  std::shared_mutex mutex;
+  // Owns resource and view.
+  reshade::api::device* device = nullptr;
+  reshade::api::resource resource = {0u};
+  reshade::api::resource_view view = {0u};
+  // The uberpost's target (RenoDX's clone) copied this frame, until the blit reads it.
+  reshade::api::resource copied_target = {0u};
+};
+Dx11SceneCopy dx11_scene_copy;
+// The blit's own scene view, restored after the draw: Unity skips rebinding views it believes are bound.
+thread_local Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> blit_scene_view;
+
+void DestroyDx11SceneCopy(reshade::api::device* device) {
+  const std::unique_lock lock(dx11_scene_copy.mutex);
+  if (device != dx11_scene_copy.device) return;
+  if (dx11_scene_copy.view.handle != 0u) {
+    device->destroy_resource_view(dx11_scene_copy.view);
+  }
+  if (dx11_scene_copy.resource.handle != 0u) {
+    device->destroy_resource(dx11_scene_copy.resource);
+  }
+  dx11_scene_copy.device = nullptr;
+  dx11_scene_copy.resource = {0u};
+  dx11_scene_copy.view = {0u};
+  dx11_scene_copy.copied_target = {0u};
+}
+
+constexpr auto CopySceneAfterUberpostDx11 = []<typename Context>(Context& context) -> renodx::utils::command_action::CallbackResult<Context> {
+  if (context.cmd_list->get_device()->get_api() != reshade::api::device_api::d3d11 || !IsEnabled(shader_injection.custom_hide_ui)) return {};
+  return {
+      .post_callback = [](Context& drawn_context, const void*) {
+        auto* cmd_list = drawn_context.cmd_list;
+        auto* device = cmd_list->get_device();
+        const auto& render_targets = renodx::utils::swapchain::GetRenderTargets(cmd_list);
+        if (render_targets.size() != 1u || render_targets[0].handle == 0u) return;
+        const auto target = GetCloneOrSelf(device->get_resource_from_view(render_targets[0]));
+        const auto target_desc = device->get_resource_desc(target);
+
+        const std::unique_lock lock(dx11_scene_copy.mutex);
+        if (dx11_scene_copy.device != nullptr && dx11_scene_copy.device != device) return;
+        dx11_scene_copy.device = device;
+        const auto copy_desc = (dx11_scene_copy.resource.handle != 0u
+                                    ? device->get_resource_desc(dx11_scene_copy.resource)
+                                    : reshade::api::resource_desc{});
+        if (copy_desc.texture.width != target_desc.texture.width
+            || copy_desc.texture.height != target_desc.texture.height
+            || copy_desc.texture.format != target_desc.texture.format) {
+          // D3D11 keeps resources alive while the GPU still uses them.
+          if (dx11_scene_copy.view.handle != 0u) {
+            device->destroy_resource_view(dx11_scene_copy.view);
+            dx11_scene_copy.view = {0u};
+          }
+          if (dx11_scene_copy.resource.handle != 0u) {
+            device->destroy_resource(dx11_scene_copy.resource);
+            dx11_scene_copy.resource = {0u};
+          }
+          if (!device->create_resource(
+                  MakeCopyDesc(target_desc),
+                  nullptr,
+                  reshade::api::resource_usage::shader_resource,
+                  &dx11_scene_copy.resource)) {
+            dx11_scene_copy.resource = {0u};
+            return;
+          }
+          if (!device->create_resource_view(
+                  dx11_scene_copy.resource,
+                  reshade::api::resource_usage::shader_resource,
+                  reshade::api::resource_view_desc(reshade::api::format_to_default_typed(target_desc.texture.format)),
+                  &dx11_scene_copy.view)) {
+            device->destroy_resource(dx11_scene_copy.resource);
+            dx11_scene_copy.resource = {0u};
+            dx11_scene_copy.view = {0u};
+            return;
+          }
+        }
+        cmd_list->copy_resource(target, dx11_scene_copy.resource);
+        dx11_scene_copy.copied_target = target;
+      },
+  };
+};
+
+// Swap the final blit's scene view for the copy taken after the uberpost.
+bool OnDx11FinalBlitDraw(reshade::api::command_list* cmd_list) {
+  if (cmd_list->get_device()->get_api() != reshade::api::device_api::d3d11 || !IsEnabled(shader_injection.custom_hide_ui)) return true;
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> scene_view;
+  context->PSGetShaderResources(0u, 1u, scene_view.GetAddressOf());
+  if (scene_view == nullptr) return true;
+  Microsoft::WRL::ComPtr<ID3D11Resource> scene;
+  scene_view->GetResource(scene.GetAddressOf());
+  const auto source = GetCloneOrSelf({reinterpret_cast<uint64_t>(scene.Get())});
+
+  const std::unique_lock lock(dx11_scene_copy.mutex);
+  if (dx11_scene_copy.copied_target.handle == 0u || source.handle != dx11_scene_copy.copied_target.handle) return true;
+  dx11_scene_copy.copied_target = {0u};
+  auto* scene_copy_view = reinterpret_cast<ID3D11ShaderResourceView*>(dx11_scene_copy.view.handle);
+  context->PSSetShaderResources(0u, 1u, &scene_copy_view);
+  blit_scene_view = std::move(scene_view);
+  return true;
+}
+
+void OnDx11FinalBlitDrawn(reshade::api::command_list* cmd_list) {
+  if (blit_scene_view == nullptr) return;
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+  context->PSSetShaderResources(0u, 1u, blit_scene_view.GetAddressOf());
+  blit_scene_view.Reset();
+}
+
+// Hide UI hotkey as a Win32 virtual-key code, 0 = none. Saved in the global section, not per preset.
+std::atomic_int hide_ui_hotkey = 0;
+// Set by the hotkey button, advanced in OnReShadePresent. While capturing, the current hotkey doesn't toggle Hide UI.
+enum HotkeyCapture : int {
+  HOTKEY_CAPTURE_NONE,
+  HOTKEY_CAPTURE_STARTED,
+  HOTKEY_CAPTURE_WAITING,
+};
+std::atomic_int hide_ui_hotkey_capture = HOTKEY_CAPTURE_NONE;
+
+// ReShade's input only counts keys while the game window has focus, and keeps counting them while its overlay is
+// open (GetAsyncKeyState returns nothing then).
+void OnReShadePresent(reshade::api::effect_runtime* runtime) {
+  switch (hide_ui_hotkey_capture.load()) {
+    case HOTKEY_CAPTURE_STARTED:
+      // Skip the frame of the click: Enter or Space may have pressed the button.
+      hide_ui_hotkey_capture.store(HOTKEY_CAPTURE_WAITING);
+      return;
+    case HOTKEY_CAPTURE_WAITING: {
+      // Lowest key code pressed this frame; codes below 0x08 are mouse buttons.
+      const auto key = static_cast<int>(runtime->last_key_pressed());
+      if (key < 0x08) return;
+      hide_ui_hotkey_capture.store(HOTKEY_CAPTURE_NONE);
+      if (key == VK_ESCAPE) return;
+      hide_ui_hotkey.store((key == VK_BACK || key == VK_DELETE) ? 0 : key);
+      reshade::set_config_value(nullptr, renodx::utils::settings::global_name.c_str(), "HideUIHotkey", hide_ui_hotkey.load());
+      return;
+    }
+    default:
+      break;
+  }
+
+  const int hotkey = hide_ui_hotkey.load();
+  // Preset Off shows the vanilla game.
+  if (hotkey == 0 || renodx::utils::settings::IsPresetOff() || !runtime->is_key_pressed(hotkey)) return;
+  renodx::utils::settings::UpdateSetting("HideUI", IsEnabled(shader_injection.custom_hide_ui) ? 0.f : 1.f);
+}
+
+bool OnReShadeOpenOverlay(reshade::api::effect_runtime* runtime, bool open, reshade::api::input_source source) {
+  if (!open) {
+    hide_ui_hotkey_capture.store(HOTKEY_CAPTURE_NONE);
+  }
+  return false;
+}
+
 // Unity UI-Default: replaced only to drop the pillarbox bars, so vanilla runs while the setting is off.
 bool OnBlackBarsReplace(reshade::api::command_list* cmd_list) {
   return IsEnabled(remove_black_bars);
 }
 
 renodx::mods::shader::CustomShaders custom_shaders = {
+    {0x4990EB8E, {
+                     .crc32 = 0x4990EB8E,
+                     .code = __0x4990EB8E,
+                     .on_draw = &OnUpscalerCopyDraw,
+                 }},
+    {0xAA3651BE, {
+                     .crc32 = 0xAA3651BE,
+                     .code = __0xAA3651BE,
+                     .on_replace = &OnFrameGenerationCopyReplace,
+                     .on_drawn = &RebindGamePipeline,
+                 }},
+    {0x854C15A7, {
+                     .crc32 = 0x854C15A7,
+                     .code = __0x854C15A7,
+                     .on_draw = &OnDlssUiCompositionDraw,
+                 }},
+    {0x20133A8B, {
+                     .crc32 = 0x20133A8B,
+                     .code = __0x20133A8B,
+                     .on_draw = &OnDx11FinalBlitDraw,
+                     .on_drawn = &OnDx11FinalBlitDrawn,
+                 }},
     CustomShaderEntryCallback(0x72D50EDB, &OnBlackBarsReplace),
     CustomShaderEntryCallback(0x7AA70E89, &OnBlackBarsReplace),
     __ALL_CUSTOM_SHADERS,
@@ -539,10 +1009,43 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.custom_hide_ui,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
         .default_value = 0.f,
-        .label = "Hide UI (DX12 DLSSFG ONLY)",
+        .label = "Hide UI",
         .section = "Effects",
-        .tooltip = "Hides the user interface.\n"
-                   "Only works with DLSSFG enabled, otherwise it does nothing.",
+        .tooltip = "Hides the user interface.",
+    },
+    new renodx::utils::settings::Setting{
+        .key = "HideUIHotkey",
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "Hide UI Hotkey",
+        .section = "Effects",
+        .tooltip = "Toggles Hide UI while the game has focus.\n"
+                   "Click the button, then press a key. Escape cancels, Backspace or Delete removes the hotkey.",
+        .on_draw = []() {
+          const int hotkey = hide_ui_hotkey.load();
+          char button_text[64] = "None";
+          if (hide_ui_hotkey_capture.load() != HOTKEY_CAPTURE_NONE) {
+            std::snprintf(button_text, sizeof(button_text), "Press a key...");
+          } else if (hotkey != 0) {
+            // MAPVK_VK_TO_VSC_EX adds the 0xE0 prefix of extended keys (arrows, Insert, right Ctrl, ...).
+            const UINT scan_code = MapVirtualKeyA(hotkey, MAPVK_VK_TO_VSC_EX);
+            const UINT extended_key_flag = (((scan_code & 0xFF00u) != 0u) ? (1u << 24) : 0u);
+            const auto key_name_lparam = static_cast<LONG>(((scan_code & 0xFFu) << 16) | extended_key_flag);
+            if (GetKeyNameTextA(key_name_lparam, button_text, sizeof(button_text)) == 0) {
+              std::snprintf(button_text, sizeof(button_text), "Key 0x%02X", hotkey);
+            }
+          }
+          // One group, so the setting's tooltip (added after on_draw) covers the button and not only the label.
+          ImGui::BeginGroup();
+          if (ImGui::Button(button_text, ImVec2(ImGui::CalcItemWidth(), 0.f))) {
+            hide_ui_hotkey_capture.store(HOTKEY_CAPTURE_STARTED);
+          }
+          ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
+          ImGui::TextUnformatted("Hide UI Hotkey");
+          ImGui::EndGroup();
+          return false;
+        },
+        .is_global = true,
     },
     new renodx::utils::settings::Setting{
         .key = "RemoveBlackBars",
@@ -703,6 +1206,16 @@ void OnInitDevice(reshade::api::device* device) {
   }
 }
 
+void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  DestroyUiLayers(swapchain->get_device());
+  DestroyDx11SceneCopy(swapchain->get_device());
+}
+
+void OnDestroyDevice(reshade::api::device* device) {
+  DestroyUiLayers(device);
+  DestroyDx11SceneCopy(device);
+}
+
 bool fired_on_init_swapchain = false;
 
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
@@ -762,6 +1275,25 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                || params[0].descriptor_table.ranges->dx_register_index != 0
                || params[0].descriptor_table.ranges->dx_register_space != 2;
       };
+
+      renodx::utils::command_action::Register(
+          CopySceneAfterUberpostDx11,
+          {
+              .shader_hash = 0xA249127B,
+              .command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW,
+          });
+      renodx::utils::command_action::Register(
+          PrepareUiLayerAtUberpost,
+          {
+              .shader_hash = 0x255B5295,
+              .command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW,
+          });
+      renodx::utils::command_action::Register(
+          PrepareUiLayerAtUpscalerCopy,
+          {
+              .shader_hash = 0x4990EB8E,
+              .command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW,
+          });
 
       renodx::mods::shader::expected_constant_buffer_index = 13;
       renodx::mods::shader::expected_constant_buffer_space = 50;
@@ -862,6 +1394,22 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       // Before mods::swapchain::Use below (copy_resource).
       zzz::ffx::Use(fdw_reason, h_module, &shader_injection);
+      reshade::register_event<reshade::addon_event::reset_command_list>(ForgetPendingUpscalerCopy);
+      reshade::register_event<reshade::addon_event::destroy_command_list>(ForgetPendingUpscalerCopy);
+      // Before mods::swapchain::Use below: the UI layer composite must finish before the swapchain proxy samples the clone.
+      reshade::register_event<reshade::addon_event::present>(OnPresent);
+      reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::reshade_present>(OnReShadePresent);
+      reshade::register_event<reshade::addon_event::reshade_open_overlay>(OnReShadeOpenOverlay);
+      {
+        int saved_hotkey = 0;
+        // ReShade's key state covers virtual-key codes below 256.
+        if (reshade::get_config_value(nullptr, renodx::utils::settings::global_name.c_str(), "HideUIHotkey", saved_hotkey)
+            && saved_hotkey > 0 && saved_hotkey < 256) {
+          hide_ui_hotkey.store(saved_hotkey);
+        }
+      }
 
       break;
     }
@@ -869,6 +1417,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_addon(h_module);
       reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
       zzz::ffx::Use(fdw_reason, h_module, &shader_injection);
+      reshade::unregister_event<reshade::addon_event::reset_command_list>(ForgetPendingUpscalerCopy);
+      reshade::unregister_event<reshade::addon_event::destroy_command_list>(ForgetPendingUpscalerCopy);
+      reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::reshade_present>(OnReShadePresent);
+      reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(OnReShadeOpenOverlay);
+      renodx::utils::command_action::Unregister(CopySceneAfterUberpostDx11);
+      renodx::utils::command_action::Unregister(PrepareUiLayerAtUberpost);
+      renodx::utils::command_action::Unregister(PrepareUiLayerAtUpscalerCopy);
       break;
   }
 

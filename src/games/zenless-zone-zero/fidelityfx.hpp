@@ -24,6 +24,7 @@
 #include "../../utils/mutex.hpp"
 #include "../../utils/resource.hpp"
 #include "../../utils/resource_upgrade.hpp"
+#include "./common.hpp"
 #include "./shared.h"
 
 // FSR frame generation: FidelityFX creates its back buffer copies and interpolation outputs on the native device, so
@@ -143,6 +144,7 @@ constexpr uint64_t CONFIGURE_SWAPCHAIN_REGISTERUIRESOURCE_DX12 = 0x00030002;
 constexpr uint64_t CREATE_CONTEXT_SWAPCHAIN_NEW_DX12 = 0x00030005;
 constexpr uint64_t CREATE_CONTEXT_SWAPCHAIN_FOR_HWND_DX12 = 0x00030006;
 constexpr uint32_t SURFACE_FORMAT_R16G16B16A16_FLOAT = 4;
+constexpr uint32_t RESOURCE_STATE_PIXEL_COMPUTE_READ = (1u << 2) | (1u << 3);
 constexpr uint32_t FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE = 1u << 5;
 constexpr uint32_t BACKBUFFER_TRANSFER_FUNCTION_SCRGB = 2;
 
@@ -172,6 +174,8 @@ static std::mutex mutex;
 static reshade::api::swapchain* swapchain = nullptr;
 static IDXGISwapChain4* frame_generation_swapchain = nullptr;
 static std::vector<reshade::api::resource> tracked_resources;
+// Fully transparent stand-in for the UI surface while Hide UI is on; released with the tracked resources.
+static reshade::api::resource transparent_ui = {0u};
 static thread_local bool creating_swapchain = false;
 
 static void Track(void* native, reshade::api::resource_usage initial_state) {
@@ -207,6 +211,10 @@ static void ReleaseTracked() {
     renodx::utils::resource::OnDestroyResource(swapchain->get_device(), resource);
   }
   tracked_resources.clear();
+  if (transparent_ui.handle != 0u) {
+    swapchain->get_device()->destroy_resource(transparent_ui);
+    transparent_ui = {0u};
+  }
 }
 
 static bool UseClone(Resource* resource) {
@@ -244,8 +252,49 @@ static bool OnCopyResource(reshade::api::command_list* cmd_list, reshade::api::r
   return false;
 }
 
+// Hide UI: the game's composition (0xBA779BCF) can't read the settings, so it gets a transparent UI surface instead.
+static void HideUi(Resource* current_ui) {
+  if (current_ui->resource == nullptr) return;
+  const std::scoped_lock lock(mutex);
+  if (swapchain == nullptr) return;
+  auto* device = swapchain->get_device();
+  const auto ui_desc = device->get_resource_desc({reinterpret_cast<uint64_t>(current_ui->resource)});
+  if (transparent_ui.handle == 0u) {
+    const reshade::api::resource_desc create_desc(
+        ui_desc.texture.width,
+        ui_desc.texture.height,
+        1u,
+        1u,
+        reshade::api::format_to_default_typed(ui_desc.texture.format),
+        1u,
+        reshade::api::memory_heap::gpu_only,
+        reshade::api::resource_usage::shader_resource);
+    // Upload zeros: not every driver or translation layer zeroes new resources.
+    const uint32_t row_pitch = reshade::api::format_row_pitch(create_desc.texture.format, create_desc.texture.width);
+    std::vector<uint8_t> zeros(static_cast<size_t>(row_pitch) * create_desc.texture.height);
+    const reshade::api::subresource_data initial_data = {
+        .data = zeros.data(),
+        .row_pitch = row_pitch,
+        .slice_pitch = static_cast<uint32_t>(zeros.size()),
+    };
+    if (!device->create_resource(create_desc, &initial_data, reshade::api::resource_usage::shader_resource, &transparent_ui)) {
+      transparent_ui = {0u};
+      return;
+    }
+  }
+  // FidelityFX recreates its UI surface with the swapchain, which also releases transparent_ui.
+  const auto transparent_desc = device->get_resource_desc(transparent_ui);
+  if (transparent_desc.texture.width != ui_desc.texture.width || transparent_desc.texture.height != ui_desc.texture.height) return;
+  current_ui->resource = reinterpret_cast<void*>(transparent_ui.handle);
+  current_ui->state = RESOURCE_STATE_PIXEL_COMPUTE_READ;
+}
+
+// Runs on FidelityFX's presenter thread.
 static uint32_t OnPresentCallback(CallbackFrameGenerationPresent* params, void* user_context) {
   UseClone(&params->current_back_buffer);
+  if (IsEnabled(shader_injection->custom_hide_ui)) {
+    HideUi(&params->current_ui);
+  }
   return game_present_callback.load()(params, user_context);
 }
 
