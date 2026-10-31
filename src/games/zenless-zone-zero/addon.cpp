@@ -782,6 +782,13 @@ renodx::mods::shader::CustomShaders custom_shaders = {
                      .on_draw = &OnDx11FinalBlitDraw,
                      .on_drawn = &OnDx11FinalBlitDrawn,
                  }},
+    // The game's FSR FG UI composition. Its layout already has root constants, so RenoDX adds no injection slot, and a
+    // requested injection would skip the replacement.
+    {0xBA779BCF, {
+                     .crc32 = 0xBA779BCF,
+                     .code = __0xBA779BCF,
+                     .on_inject = [](reshade::api::command_list*) { return false; },
+                 }},
     CustomShaderEntryCallback(0x72D50EDB, &OnBlackBarsReplace),
     CustomShaderEntryCallback(0x7AA70E89, &OnBlackBarsReplace),
     __ALL_CUSTOM_SHADERS,

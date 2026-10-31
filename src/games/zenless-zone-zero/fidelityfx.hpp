@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <shared_mutex>
 #include <vector>
 
 #include <d3d12.h>
@@ -125,6 +124,28 @@ struct DispatchFrameGeneration {
   uint64_t frame_id;
 };
 
+struct DispatchFrameGenerationPrepareV2 {
+  Header header;
+  uint64_t frame_id;
+  uint32_t flags;
+  void* command_list;
+  uint32_t render_size[2];
+  float jitter_offset[2];
+  float motion_vector_scale[2];
+  float frame_time_delta;
+  bool reset;
+  float camera_near;
+  float camera_far;
+  float camera_fov_angle_vertical;
+  float view_space_to_meters_factor;
+  Resource depth;
+  Resource motion_vectors;
+  float camera_position[3];
+  float camera_up[3];
+  float camera_right[3];
+  float camera_forward[3];
+};
+
 // Guards the copied layouts against an edit that drifts from the SDK headers (x64).
 static_assert(sizeof(Resource) == 48 && offsetof(Resource, state) == 40);
 static_assert(sizeof(CreateContextFrameGeneration) == 40 && offsetof(CreateContextFrameGeneration, back_buffer_format) == 36);
@@ -135,10 +156,14 @@ static_assert(sizeof(ConfigureFrameGeneration) == 144 && offsetof(ConfigureFrame
 static_assert(sizeof(ConfigureSwapChainRegisterUiResource) == 72 && offsetof(ConfigureSwapChainRegisterUiResource, flags) == 64);
 static_assert(sizeof(DispatchFrameGeneration) == 312 && offsetof(DispatchFrameGeneration, back_buffer_transfer_function) == 272
               && offsetof(DispatchFrameGeneration, frame_id) == 304);
+static_assert(sizeof(DispatchFrameGenerationPrepareV2) == 232
+              && offsetof(DispatchFrameGenerationPrepareV2, motion_vector_scale) == 56
+              && offsetof(DispatchFrameGenerationPrepareV2, depth) == 88);
 
 constexpr uint64_t CREATE_CONTEXT_FRAMEGENERATION = 0x00020001;
 constexpr uint64_t CONFIGURE_FRAMEGENERATION = 0x00020002;
 constexpr uint64_t DISPATCH_FRAMEGENERATION = 0x00020003;
+constexpr uint64_t DISPATCH_FRAMEGENERATION_PREPARE_V2 = 0x0002000C;
 constexpr uint64_t CREATE_CONTEXT_SWAPCHAIN_WRAP_DX12 = 0x00030001;
 constexpr uint64_t CONFIGURE_SWAPCHAIN_REGISTERUIRESOURCE_DX12 = 0x00030002;
 constexpr uint64_t CREATE_CONTEXT_SWAPCHAIN_NEW_DX12 = 0x00030005;
@@ -146,6 +171,7 @@ constexpr uint64_t CREATE_CONTEXT_SWAPCHAIN_FOR_HWND_DX12 = 0x00030006;
 constexpr uint32_t SURFACE_FORMAT_R16G16B16A16_FLOAT = 4;
 constexpr uint32_t RESOURCE_STATE_PIXEL_COMPUTE_READ = (1u << 2) | (1u << 3);
 constexpr uint32_t FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE = 1u << 5;
+constexpr uint32_t UI_COMPOSITION_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING = 1u << 1;
 constexpr uint32_t BACKBUFFER_TRANSFER_FUNCTION_SCRGB = 2;
 
 using CreateContextFn = uint32_t (*)(void**, Header*, const void*);
@@ -156,8 +182,8 @@ static CreateContextFn real_create_context = nullptr;
 static ConfigureFn real_configure = nullptr;
 static DispatchFn real_dispatch = nullptr;
 static std::atomic<PresentCallback> game_present_callback = nullptr;
-// The UI clone last registered with FidelityFX, the source of its per-present UI copy. Only RenoDX clones: the game
-// never copies from those itself.
+// The UI clone registered with FidelityFX until its UI copy (one per registration, at the next present) consumes it.
+// Only RenoDX clones: the game never copies from those itself.
 static std::atomic<void*> registered_ui = nullptr;
 
 static renodx::utils::resource::ResourceUpgradeInfo clone_info = {
@@ -211,6 +237,7 @@ static void ReleaseTracked() {
     renodx::utils::resource::OnDestroyResource(swapchain->get_device(), resource);
   }
   tracked_resources.clear();
+  registered_ui.store(nullptr);
   if (transparent_ui.handle != 0u) {
     swapchain->get_device()->destroy_resource(transparent_ui);
     transparent_ui = {0u};
@@ -238,7 +265,17 @@ static bool UseClone(Resource* resource) {
 // skipped (UI missing for a frame) or written to the old resource's freed clone (crash). Its first use is this copy,
 // so reset the record first; registered before RenoDX's own copy_resource handler.
 static bool OnCopyResource(reshade::api::command_list* cmd_list, reshade::api::resource source, reshade::api::resource dest) {
-  if (source.handle == 0u || source.handle != reinterpret_cast<uint64_t>(registered_ui.load())) return false;
+  // Consumed here: the registered clone can be destroyed and its address reused by any resource afterwards.
+  void* expected = reinterpret_cast<void*>(source.handle);
+  if (source.handle == 0u || expected != registered_ui.load()
+      || !registered_ui.compare_exchange_strong(expected, nullptr)) {
+    return false;
+  }
+  bool is_live_clone = false;
+  renodx::utils::resource::GetLiveResourceInfo(source, [&](const renodx::utils::resource::ResourceInfo& info) {
+    is_live_clone = info.is_clone;
+  });
+  if (!is_live_clone) return false;
   auto* device = cmd_list->get_device();
   const auto desc = device->get_resource_desc(dest);
   bool stale = true;
@@ -335,13 +372,28 @@ static uint32_t OnConfigure(void** context, const Header* desc) {
   if (desc->type == CONFIGURE_SWAPCHAIN_REGISTERUIRESOURCE_DX12) {
     // The game draws its UI into RenoDX's clone; FidelityFX copies the registered resource for composition.
     auto register_ui = *reinterpret_cast<const ConfigureSwapChainRegisterUiResource*>(desc);
-    registered_ui = UseClone(&register_ui.ui_resource) ? register_ui.ui_resource.resource : nullptr;
+    // Without internal double buffering FidelityFX reads the UI directly and never copies it.
+    const bool cloned = UseClone(&register_ui.ui_resource);
+    registered_ui.store((cloned && (register_ui.flags & UI_COMPOSITION_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING) != 0u)
+                            ? register_ui.ui_resource.resource
+                            : nullptr);
     return real_configure(context, &register_ui.header);
   }
   return real_configure(context, desc);
 }
 
 static uint32_t OnDispatch(void** context, const Header* desc) {
+  if (desc != nullptr && desc->type == DISPATCH_FRAMEGENERATION_PREPARE_V2) {
+    auto prepare = *reinterpret_cast<const DispatchFrameGenerationPrepareV2*>(desc);
+    // ZZZ's motion vectors are in UV space, but it tells FSR frame generation they are in pixels (scale 1,1).
+    // Scale them by the render size, as OptiScaler does with the same data from Streamline; otherwise generated
+    // frames blend instead of interpolating (double image).
+    if (prepare.motion_vector_scale[0] == 1.f && prepare.motion_vector_scale[1] == 1.f) {
+      prepare.motion_vector_scale[0] = static_cast<float>(prepare.render_size[0]);
+      prepare.motion_vector_scale[1] = static_cast<float>(prepare.render_size[1]);
+      return real_dispatch(context, &prepare.header);
+    }
+  }
   if (desc == nullptr || desc->type != DISPATCH_FRAMEGENERATION) return real_dispatch(context, desc);
 
   auto dispatch = *reinterpret_cast<const DispatchFrameGeneration*>(desc);
