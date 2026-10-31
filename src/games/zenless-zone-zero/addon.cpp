@@ -52,6 +52,7 @@
 #include "../../utils/state.hpp"
 #include "../../utils/swapchain.hpp"
 #include "../../utils/vtable.hpp"
+#include "./anti_lag.hpp"
 #include "./common.hpp"
 #include "./fidelityfx.hpp"
 #include "./shared.h"
@@ -1210,6 +1211,21 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return !has_early_load_entry; },
     },
     new renodx::utils::settings::Setting{
+        .key = "AntiLag2",
+        .binding = &zzz::anti_lag::enabled_setting,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "AMD Anti-Lag 2",
+        .section = "Display Output",
+        .tooltip = "Reduces input latency, also with FSR frame generation.\n"
+                   "Turn off if another tool, such as fakenvapi, already provides Anti-Lag 2.",
+        .is_global = true,
+        .is_visible = []() {
+          const std::shared_lock lock(zzz::anti_lag::state.mutex);
+          return zzz::anti_lag::state.context.api != nullptr;
+        },
+    },
+    new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
         .label = "Reset All",
         .section = "Presets",
@@ -1558,6 +1574,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::register_event<reshade::addon_event::reshade_present>(OnReShadePresent);
       reshade::register_event<reshade::addon_event::reshade_open_overlay>(OnReShadeOpenOverlay);
+      zzz::anti_lag::Use(fdw_reason, h_module, optiscaler_loaded);
       {
         int saved_hotkey = 0;
         // ReShade's key state covers virtual-key codes below 256.
@@ -1580,6 +1597,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::reshade_present>(OnReShadePresent);
       reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(OnReShadeOpenOverlay);
+      zzz::anti_lag::Use(fdw_reason, h_module, optiscaler_loaded);
       renodx::utils::command_action::Unregister(OnIndirectCommand);
       renodx::utils::command_action::Unregister(SkipOutlineDrawDx11);
       renodx::utils::command_action::Unregister(CopySceneAfterUberpostDx11);

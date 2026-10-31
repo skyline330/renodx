@@ -18,7 +18,7 @@
 
 #include "../../utils/mutex.hpp"
 
-// Helpers shared by addon.cpp, fidelityfx.hpp.
+// Helpers shared by addon.cpp, fidelityfx.hpp and anti_lag.hpp.
 namespace zzz {
 
 // By reference, so the value is read under the lock: the overlay writes settings under it on another thread.
