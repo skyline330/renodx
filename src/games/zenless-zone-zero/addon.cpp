@@ -21,11 +21,13 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <d3d11.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #include <deps/imgui/imgui.h>
@@ -37,6 +39,7 @@
 #include "../../mods/swapchain.hpp"
 #include "../../utils/command_action.hpp"
 #include "../../utils/data.hpp"
+#include "../../utils/directx.hpp"
 #include "../../utils/dlss_hook.hpp"
 #include "../../utils/log.hpp"
 #include "../../utils/mutex.hpp"
@@ -55,7 +58,10 @@
 
 namespace {
 
+using zzz::GetModuleFromAddress;
 using zzz::IsEnabled;
+using zzz::IsOptiScalerLoaded;
+using zzz::MakeCopyDesc;
 
 ShaderInjectData shader_injection;
 // Fixed size: see shared.h.
@@ -80,6 +86,8 @@ bool IsPsychoV17Enabled() { return shader_injection.tone_map_type == RENODX_TONE
 HMODULE addon_module = nullptr;
 bool has_early_load_entry = false;
 bool early_load_entry_added = false;
+// Set in DllMain. OptiScaler loads before ReShade, as d3d12.dll or another proxy DLL.
+bool optiscaler_loaded = false;
 
 std::filesystem::path GetAddonPath() {
   std::wstring path(32768, L'\0');
@@ -158,22 +166,16 @@ void AddLoadFromDllMainEntry() {
 
 // Streamline answers this IID with the object below its proxy. The Streamline v2 hooks put ReShade's device, queues
 // and swapchain above Streamline's, and ReShade forwards unknown IIDs, so tools that unwrap Streamline proxies
-// (OptiScaler) get native objects and work past ReShade and Streamline. Only Streamline may unwrap through ReShade.
+// (OptiScaler) get native objects and work past ReShade and Streamline. With OptiScaler, only Streamline may unwrap
+// through ReShade; without it, tools such as ReLimiter need the native queue.
 constexpr GUID IID_STREAMLINE_BASE_INTERFACE = {0xADEC44E2, 0x61F0, 0x45C3, {0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF}};
 
 using QueryInterfaceFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, REFIID, void**);
 
-// Original QueryInterface per Streamline proxy class (device, command queue, swapchain); each class shares its vtable
-// across instances. Published before the vtable can reach the hook, and never cleared.
-std::atomic<QueryInterfaceFn> streamline_query_interfaces[3] = {};
+// Original QueryInterface per Streamline proxy class (device, command queue, swapchain, factory); each class shares its
+// vtable across instances. Published before the vtable can reach the hook, and never cleared.
+std::atomic<QueryInterfaceFn> streamline_query_interfaces[4] = {};
 std::mutex streamline_query_interface_mutex;
-
-HMODULE GetModuleFromAddress(void* address) {
-  HMODULE module = nullptr;
-  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                     static_cast<LPCWSTR>(address), &module);
-  return module;
-}
 
 template <size_t Index>
 HRESULT STDMETHODCALLTYPE StreamlineQueryInterface(IUnknown* proxy, REFIID riid, void** object) {
@@ -199,9 +201,13 @@ constexpr QueryInterfaceFn STREAMLINE_QUERY_INTERFACE_HOOKS[] = {
     &StreamlineQueryInterface<0>,
     &StreamlineQueryInterface<1>,
     &StreamlineQueryInterface<2>,
+    &StreamlineQueryInterface<3>,
 };
 
 void GuardStreamlineUnwrap(uint64_t native, size_t index) {
+  // Decided at the first call (the first device), so an OptiScaler loaded after this addon is still guarded.
+  static const bool guard = optiscaler_loaded || IsOptiScalerLoaded();
+  if (!guard) return;
   auto* proxy = reinterpret_cast<IUnknown*>(native);
   if (proxy == nullptr || streamline_query_interfaces[index].load(std::memory_order_acquire) != nullptr) return;
   IUnknown* base = nullptr;
@@ -235,6 +241,21 @@ void GuardStreamlineUnwrap(uint64_t native, size_t index) {
 // Registered after the Streamline v2 hooks, so these see objects Streamline has already upgraded.
 void OnInitStreamlineDevice(reshade::api::device* device) {
   GuardStreamlineUnwrap(device->get_native(), 0);
+  if (!optiscaler_loaded || streamline_query_interfaces[3].load(std::memory_order_acquire) != nullptr) return;
+
+  // OptiScaler creates its frame generation swapchain on the factory below Streamline's, past ReShade, so RenoDX never
+  // sees it. Guard the factory class too, from a factory made like the game's (ReShade's in front of Streamline's).
+  auto* create_factory = reinterpret_cast<decltype(&CreateDXGIFactory2)>(
+      GetProcAddress(GetModuleHandleW(L"sl.interposer.dll"), "CreateDXGIFactory2"));
+  IDXGIFactory2* factory = nullptr;
+  if (create_factory == nullptr || FAILED(create_factory(0, IID_PPV_ARGS(&factory)))) return;
+  // ReShade's factory proxy answers with the factory it wraps.
+  renodx::utils::directx::ReShadeRetrieveBaseInterface* streamline_factory = nullptr;
+  if (SUCCEEDED(factory->QueryInterface(&streamline_factory))) {
+    GuardStreamlineUnwrap(reinterpret_cast<uint64_t>(streamline_factory), 3);
+    streamline_factory->Release();
+  }
+  factory->Release();
 }
 
 void OnInitStreamlineCommandQueue(reshade::api::command_queue* queue) {
@@ -286,18 +307,6 @@ void RebindGamePipeline(reshade::api::command_list* cmd_list) {
   if (pipeline.handle != 0u) {
     cmd_list->bind_pipeline(bind.stages, pipeline);
   }
-}
-
-reshade::api::resource_desc MakeCopyDesc(const reshade::api::resource_desc& source) {
-  return reshade::api::resource_desc(
-      source.texture.width,
-      source.texture.height,
-      1u,
-      1u,
-      source.texture.format,
-      1u,
-      reshade::api::memory_heap::gpu_only,
-      reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest);
 }
 
 // copy_resource between two resources in the given states; both return to them afterwards.
@@ -353,12 +362,16 @@ reshade::api::resource GetCloneOrSelf(reshade::api::resource resource) {
   return resource;
 }
 
-// Null unless the back buffer is the only render target.
+// Null unless the back buffer is the only render target. With OptiScaler's frame generation off, the game draws into
+// the buffers of OptiScaler's idle frame generation swapchain instead, which FidelityFX copies to the back buffer.
 reshade::api::resource GetBoundBackBufferClone(reshade::api::command_list* cmd_list) {
-  if (!renodx::utils::swapchain::HasBackBufferRenderTarget(cmd_list)) return {0u};
   const auto& render_targets = renodx::utils::swapchain::GetRenderTargets(cmd_list);
   if (render_targets.size() != 1u || render_targets[0].handle == 0u) return {0u};
-  return GetCloneOrSelf(cmd_list->get_device()->get_resource_from_view(render_targets[0]));
+  const auto target = cmd_list->get_device()->get_resource_from_view(render_targets[0]);
+  if (!renodx::utils::swapchain::HasBackBufferRenderTarget(cmd_list) && !zzz::ffx::IsIdleFrameGenerationBuffer(target)) {
+    return {0u};
+  }
+  return GetCloneOrSelf(target);
 }
 
 void DestroyUiLayers(reshade::api::device* device) {
@@ -496,10 +509,18 @@ void OnPresent(
 
   const std::unique_lock lock(ui_layers.mutex);
   if (device != ui_layers.device) return;
-  const auto found = ui_layers.layers.find(back_buffer_clone.handle);
+  auto found = ui_layers.layers.find(back_buffer_clone.handle);
+  if (found == ui_layers.layers.end() && optiscaler_loaded) {
+    found = std::ranges::find_if(ui_layers.layers, [](const auto& entry) {
+      const auto& [clone_handle, layer] = entry;
+      return layer.separated;
+    });
+  }
   if (found == ui_layers.layers.end()) return;
-  auto& [clone_handle, layer] = *found;
+  auto& [layer_clone_handle, layer] = *found;
   if (!layer.separated) return;
+  // With OptiScaler, the layer is in its frame generation swapchain buffer, already copied here with the UI.
+  const reshade::api::resource layer_target = {layer_clone_handle};
   layer.separated = false;
   ui_layers.injection = injection;
 
@@ -507,6 +528,10 @@ void OnPresent(
   CopyResourceWithBarriers(cmd_list, back_buffer_clone, reshade::api::resource_usage::render_target,
                            ui_layers.ui_copy, reshade::api::resource_usage::shader_resource);
   if (layer.composite_pass.Render(cmd_list, queue)) {
+    if (layer_target != back_buffer_clone) {
+      CopyResourceWithBarriers(cmd_list, layer_target, reshade::api::resource_usage::render_target,
+                               back_buffer_clone, reshade::api::resource_usage::render_target);
+    }
     // RenoDX's swapchain proxy samples the clone next without a transition (AMD showed tiles of the cleared UI layer).
     cmd_list->barrier(back_buffer_clone, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
     cmd_list->barrier(back_buffer_clone, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
@@ -1363,6 +1388,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       addon_module = h_module;
       has_early_load_entry = HasLoadFromDllMainEntry(ReadLoadFromDllMain());
+      optiscaler_loaded = IsOptiScalerLoaded();
+      if (optiscaler_loaded) {
+        renodx::utils::log::i("OptiScaler detected: keeping its frame generation in HDR.");
+      }
       if (!has_early_load_entry) {
         reshade::log::message(reshade::log::level::warning,
                              "Not listed in [ADDON] LoadFromDllMain: DLSS HDR/frame generation support disabled.");
@@ -1520,7 +1549,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
 
       // Before mods::swapchain::Use below (copy_resource).
-      zzz::ffx::Use(fdw_reason, h_module, &shader_injection);
+      zzz::ffx::Use(fdw_reason, h_module, &shader_injection, optiscaler_loaded);
       reshade::register_event<reshade::addon_event::reset_command_list>(ForgetPendingUpscalerCopy);
       reshade::register_event<reshade::addon_event::destroy_command_list>(ForgetPendingUpscalerCopy);
       // Before mods::swapchain::Use below: the UI layer composite must finish before the swapchain proxy samples the clone.
@@ -1543,7 +1572,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_DETACH:
       reshade::unregister_addon(h_module);
       reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
-      zzz::ffx::Use(fdw_reason, h_module, &shader_injection);
+      zzz::ffx::Use(fdw_reason, h_module, &shader_injection, optiscaler_loaded);
       reshade::unregister_event<reshade::addon_event::reset_command_list>(ForgetPendingUpscalerCopy);
       reshade::unregister_event<reshade::addon_event::destroy_command_list>(ForgetPendingUpscalerCopy);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
