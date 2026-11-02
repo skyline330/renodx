@@ -1368,6 +1368,12 @@ void OnDestroyDevice(reshade::api::device* device) {
 bool fired_on_init_swapchain = false;
 
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (renodx::mods::swapchain::use_resource_cloning_dx12_only && swapchain->get_device()->get_api() == reshade::api::device_api::d3d11) {
+    static std::atomic_flag warned;
+    if (!warned.test_and_set()) {
+      renodx::utils::log::w("D3D11 swapchain despite -use-d3d12 on the command line: HDR may be incomplete.");
+    }
+  }
   // ReShade's native swapchain is Streamline's proxy when the Streamline v2 hooks are active.
   if (has_early_load_entry) {
     GuardStreamlineUnwrap(swapchain->get_device()->get_native(), 0);
@@ -1473,6 +1479,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::swapchain::expected_constant_buffer_index = 13;
       renodx::mods::swapchain::expected_constant_buffer_space = 50;
       renodx::mods::swapchain::use_resource_cloning = true;
+      // Unity takes the graphics API from the command line (HoYoPlay passes -use-d3d12). Without the DX11 cloning events,
+      // ReShade skips its locked GPU address lookup on every CreateConstantBufferView.
+      {
+        const std::wstring_view command_line = GetCommandLineW();
+        renodx::mods::swapchain::use_resource_cloning_dx12_only =
+            (command_line.find(L"-use-d3d12") != std::wstring_view::npos || command_line.find(L"-force-d3d12") != std::wstring_view::npos)
+            && command_line.find(L"-use-d3d11") == std::wstring_view::npos
+            && command_line.find(L"-force-d3d11") == std::wstring_view::npos
+            && command_line.find(L"-force-vulkan") == std::wstring_view::npos;
+      }
       renodx::utils::random::binds.push_back(&shader_injection.custom_random);
 
       renodx::mods::swapchain::swap_chain_proxy_shaders = {
