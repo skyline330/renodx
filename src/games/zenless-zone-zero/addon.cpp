@@ -1489,7 +1489,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             && command_line.find(L"-force-d3d11") == std::wstring_view::npos
             && command_line.find(L"-force-vulkan") == std::wstring_view::npos;
       }
-      renodx::utils::random::binds.push_back(&shader_injection.custom_random);
 
       renodx::mods::swapchain::swap_chain_proxy_shaders = {
           {
@@ -1563,7 +1562,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             },
             .is_global = true,
         };
-        renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, setting);
+        setting->ReadFromConfig(renodx::utils::settings::global_name);
         bool is_hdr10 = setting->GetValue() == 4;
         renodx::mods::swapchain::SetUseHDR10(is_hdr10);
         renodx::mods::swapchain::use_resize_buffer = setting->GetValue() < 4;
@@ -1625,7 +1624,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
-  renodx::utils::random::Use(fdw_reason);
+  renodx::utils::random::Use(fdw_reason, {&shader_injection.custom_random});
   // Late Streamline hooks miss the game's setup and break rendering, so leave DLSS untouched instead.
   if (has_early_load_entry) {
     renodx::utils::dlss_hook::Use(fdw_reason);
