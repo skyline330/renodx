@@ -658,6 +658,22 @@ void OnDx11FinalBlitDrawn(reshade::api::command_list* cmd_list) {
   blit_scene_view.Reset();
 }
 
+// No key: never saved, and every preset load turns it off (ResetHideUi). The game isn't playable without its UI.
+renodx::utils::settings::Setting* const hide_ui_setting = new renodx::utils::settings::Setting{
+    .binding = &shader_injection.custom_hide_ui,
+    .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+    .default_value = 0.f,
+    .label = "Hide UI",
+    .section = "Effects",
+    .tooltip = "Hides the user interface. Always off when the game starts.",
+};
+
+// Without a key the settings presets don't cover it: preset loads, Preset Off, HDR Look and Reset All call this.
+void ResetHideUi() {
+  const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+  hide_ui_setting->Set(0.f)->Write();
+}
+
 // Hide UI hotkey as a Win32 virtual-key code, 0 = none. Saved in the global section, not per preset.
 std::atomic_int hide_ui_hotkey = 0;
 // Set by the hotkey button, advanced in OnReShadePresent. While capturing, the current hotkey doesn't toggle Hide UI.
@@ -693,7 +709,8 @@ void OnReShadePresent(reshade::api::effect_runtime* runtime) {
   const int hotkey = hide_ui_hotkey.load();
   // Preset Off shows the vanilla game.
   if (hotkey == 0 || renodx::utils::settings::IsPresetOff() || !runtime->is_key_pressed(hotkey)) return;
-  renodx::utils::settings::UpdateSetting("HideUI", IsEnabled(shader_injection.custom_hide_ui) ? 0.f : 1.f);
+  const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+  hide_ui_setting->Set((hide_ui_setting->GetValue() == 0.f) ? 1.f : 0.f)->Write();
 }
 
 bool OnReShadeOpenOverlay(reshade::api::effect_runtime* runtime, bool open, reshade::api::input_source source) {
@@ -1118,15 +1135,7 @@ renodx::utils::settings::Settings settings = {
         .min = 80.f,
         .max = 1000.f,
     },
-    new renodx::utils::settings::Setting{
-        .key = "HideUI",
-        .binding = &shader_injection.custom_hide_ui,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Hide UI",
-        .section = "Effects",
-        .tooltip = "Hides the user interface.",
-    },
+    hide_ui_setting,
     new renodx::utils::settings::Setting{
         .key = "HideUIHotkey",
         .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
@@ -1236,6 +1245,7 @@ renodx::utils::settings::Settings settings = {
             if (!setting->can_reset) continue;
             renodx::utils::settings::UpdateSetting(setting->key, setting->default_value);
           }
+          ResetHideUi();
         },
     },
     new renodx::utils::settings::Setting{
@@ -1325,15 +1335,16 @@ void OnPresetOff() {
       {"FxBloomIntensity", 50.f},
       {"FxRCASAmount", 0.f},
       {"FxFilmGrainAmount", 0.f},
-      {"HideUI", 0.f},
       {"RemoveBlackBars", 0.f},
       {"RemoveCharacterFade", 0.f},
       {"RemoveCharacterOutlines", 0.f},
   });
+  ResetHideUi();
 }
 
 void OnPresetHdrLook() {
   renodx::utils::settings::ResetSettings();
+  ResetHideUi();
   renodx::utils::settings::UpdateSettings({
       {"ToneMapWhiteClip", 20.f},
       {"ColorGradeHighlights", 50.f},
@@ -1621,7 +1632,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       break;
   }
 
-  renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff, &ResetHideUi);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
   renodx::utils::random::Use(fdw_reason, {&shader_injection.custom_random});
