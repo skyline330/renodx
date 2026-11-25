@@ -20,7 +20,11 @@ float4 main(
     noperspective float4 SV_Position: SV_Position) : SV_Target {
   float4 SV_Target = t0.SampleLevel(s0, TEXCOORD, 0.0f);
 
-  SV_Target.xyz = ApplyRCAS(SV_Target.xyz, TEXCOORD, t0, s0);
+  const bool ap1_input = RENODX_UPSCALER_COLOR_SPACE_ENCODED;
+  SV_Target.xyz = ApplyRCAS(SV_Target.xyz, TEXCOORD, t0, s0, ap1_input);
+  if (ap1_input) {
+    SV_Target.xyz = renodx::color::bt709::from::AP1(SV_Target.xyz);
+  }
 
   if (cb0[2].x > 0.5f) {
     SV_Target.xyz += t1.SampleLevel(s1, TEXCOORD * cb0[3].xy, 0.0f).xyz;

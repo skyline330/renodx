@@ -433,7 +433,7 @@ float4 main(
   _52 = select(_44, select((_47 < 1.0f), 0.0f, 1.0f), select((_47 > 0.0f), 0.0f, 1.0f));
 
   // _55 = t1.SampleBias(s1, float2(_26, _47), (Globals_976), int2(0, 0));
-  float4 _VR_SourceImage0 = renodx::draw::InvertIntermediatePass(t1.SampleBias(s1, float2(_26, _47), (Globals_976), int2(0, 0)));
+  float4 _VR_SourceImage0 = InvertUberpostIntermediatePass(t1.SampleBias(s1, float2(_26, _47), (Globals_976), int2(0, 0)));
   float4 untonemapped = _VR_SourceImage0;
   _VR_SourceImage0.xyz = renodx::tonemap::dice::BT709(_VR_SourceImage0.xyz, 1.0f, 0.5f);
 
@@ -826,9 +826,9 @@ float4 main(
   _2154 = t1.SampleBias(s1, float2((VREffectsCBuffer_352.z + _26), ((VREffectsCBuffer_352.w * _29) + _47)), (Globals_976), int2(0, 0));
   _2171 = t1.SampleBias(s1, float2((VREffectsCBuffer_368.x + _26), ((VREffectsCBuffer_368.y * _29) + _47)), (Globals_976), int2(0, 0));
 
-  _2137.xyz = renodx::tonemap::dice::BT709(renodx::draw::InvertIntermediatePass(_2137.xyz), 1.0f, 0.5f);
-  _2154.xyz = renodx::tonemap::dice::BT709(renodx::draw::InvertIntermediatePass(_2154.xyz), 1.0f, 0.5f);
-  _2171.xyz = renodx::tonemap::dice::BT709(renodx::draw::InvertIntermediatePass(_2171.xyz), 1.0f, 0.5f);
+  _2137.xyz = renodx::tonemap::dice::BT709(InvertUberpostIntermediatePass(_2137.xyz), 1.0f, 0.5f);
+  _2154.xyz = renodx::tonemap::dice::BT709(InvertUberpostIntermediatePass(_2154.xyz), 1.0f, 0.5f);
+  _2171.xyz = renodx::tonemap::dice::BT709(InvertUberpostIntermediatePass(_2171.xyz), 1.0f, 0.5f);
 
   _2194 = (((((VREffectsCBuffer_384.x * _2137.x) - _2128) + (VREffectsCBuffer_400.x * _2154.y)) + (VREffectsCBuffer_416.x * _2171.z)) * VREffectsCBuffer_368.z) + _2128;
   _2195 = (((((VREffectsCBuffer_384.y * _2137.x) - _2129) + (VREffectsCBuffer_400.y * _2154.y)) + (VREffectsCBuffer_416.y * _2171.z)) * VREffectsCBuffer_368.z) + _2129;

@@ -882,12 +882,17 @@ static void OnInitDevice(reshade::api::device* device) {
   }
 }
 
+// Buffers of FidelityFX's frame generation swapchain (native FSR FG and OptiScaler, FG on or off).
+static bool IsFrameGenerationBuffer(reshade::api::resource resource) {
+  const std::scoped_lock lock(mutex);
+  return std::ranges::find(tracked_resources, resource) != tracked_resources.end();
+}
+
 // With OptiScaler's frame generation off, the game draws into the buffers of OptiScaler's idle frame generation
 // swapchain instead of the back buffer, and FidelityFX copies them to the back buffer.
 static bool IsIdleFrameGenerationBuffer(reshade::api::resource resource) {
   if (!optiscaler_loaded || frame_generation_enabled.load()) return false;
-  const std::scoped_lock lock(mutex);
-  return std::ranges::find(tracked_resources, resource) != tracked_resources.end();
+  return IsFrameGenerationBuffer(resource);
 }
 
 // Call where the events belong in addon.cpp's registration order: copy_resource before mods::swapchain::Use.

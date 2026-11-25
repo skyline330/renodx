@@ -52,6 +52,10 @@
 #define CUSTOM_CHROMATIC_ABERRATION shader_injection.custom_chromatic_aberration
 #define CUSTOM_SCREEN_WIDTH         shader_injection.custom_screen_width
 #define CUSTOM_SCREEN_HEIGHT        shader_injection.custom_screen_height
+// Per-draw flag injected via on_inject on a UI-only slot (always >= 0 in global settings). Keeps ShaderInjectData at
+// 33 floats. RenoDX injects only the slots that fit in a nearly full root signature; slot 22 sits before
+// custom_rcas/custom_vignette at 25..28, which the uberposts and upscaler copies already read, so it always arrives.
+#define RENODX_UPSCALER_COLOR_SPACE_ENCODED (shader_injection.custom_screen_width < 0.f)
 
 // Must be 32bit aligned
 // Should be 4x32

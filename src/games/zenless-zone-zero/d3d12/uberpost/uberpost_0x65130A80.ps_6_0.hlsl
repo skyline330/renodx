@@ -575,7 +575,7 @@ float4 main(
   SV_Target.z = _841;
   SV_Target.w = _512;
 
-  SV_Target.xyz = renodx::draw::RenderIntermediatePass(SV_Target.xyz);
+  SV_Target.xyz = UberpostIntermediatePass(SV_Target.xyz);
 
   return SV_Target;
 }
