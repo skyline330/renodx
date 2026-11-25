@@ -1039,6 +1039,11 @@ renodx::mods::shader::CustomShaders custom_shaders = {
                      .on_inject = [](reshade::api::command_list*) { return false; },
                      .on_drawn = &RebindGamePipeline,
                  }},
+    {0x75D37B40, {
+                     .crc32 = 0x75D37B40,
+                     .code = __0x75D37B40,
+                     .on_inject = [](reshade::api::command_list*) { return false; },
+                 }},
     {0x854C15A7, {
                      .crc32 = 0x854C15A7,
                      .code = __0x854C15A7,
