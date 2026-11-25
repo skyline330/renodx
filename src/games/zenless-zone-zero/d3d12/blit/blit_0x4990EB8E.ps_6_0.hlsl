@@ -1,7 +1,9 @@
 #include "../../common.hlsli"
 
-// Copies the DLSS/FSR output to the back buffer before the UI (also with frame generation); the DX12 counterpart
-// of the DX11 final blit for RCAS and film grain. TAA, SMAA and no AA write the back buffer from the uberpost.
+// Copies the DLSS/FSR output to the screen (back buffer or frame generation buffer) before the UI, and into
+// display-size buffers for blurred menus and photo-mode previews; the DX12 counterpart of the DX11 final blit for RCAS
+// and film grain, and where the AP1 upscaler input is decoded. TAA, SMAA and no AA write the back buffer from the
+// uberpost.
 
 Texture2D<float4> t0 : register(t0);
 

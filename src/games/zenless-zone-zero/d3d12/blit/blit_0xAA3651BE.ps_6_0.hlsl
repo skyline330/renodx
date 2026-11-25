@@ -1,7 +1,8 @@
 #include "../../common.hlsli"
 
-// Generic flipped blit. Only bound for the frame generation scene copy of the DLSS/FSR output (see addon.cpp), which
-// is what the screen shows under the UI with frame generation; adds RCAS and film grain like 0x4990EB8E.
+// Generic flipped blit. Only bound for display-size colour copies on a command list after a 0x4990EB8E upscaler copy
+// (see addon.cpp); with frame generation that is the copy the screen shows under the UI. Adds RCAS, film grain and the
+// AP1 decode like 0x4990EB8E.
 
 Texture2D<float4> t0 : register(t0);
 

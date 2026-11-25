@@ -315,7 +315,7 @@ struct LastUberpostDraw {
   bool encoded = false;
 };
 
-struct PendingUpscalerCopy {
+struct LastUpscalerCopy {
   uint32_t width = 0u;
   uint32_t height = 0u;
   bool encoded = false;
@@ -329,15 +329,15 @@ std::atomic<uint64_t> upscaler_input = 0u;
 renodx::utils::data::ParallelFlatHashMap<reshade::api::command_list*, LastUberpostDraw, std::shared_mutex>
     last_uberpost_draws;
 
-// Last 0x4990EB8E draw (DLSS/FSR output copy) per command list. With frame generation, the next 0xAA3651BE draw
-// into a target of the same size copies the upscaler output for display.
-renodx::utils::data::ParallelFlatHashMap<reshade::api::command_list*, PendingUpscalerCopy, std::shared_mutex>
-    pending_upscaler_copies;
+// Last 0x4990EB8E draw (DLSS/FSR output copy) per command list. Following 0xAA3651BE and 0xF1F5DD47 draws into
+// colour targets of the same size copy the upscaler output for frame generation and photo-mode capture.
+renodx::utils::data::ParallelFlatHashMap<reshade::api::command_list*, LastUpscalerCopy, std::shared_mutex>
+    last_upscaler_copies;
 
 // Per-command-list upscaler state belongs to one recording (reset_command_list, destroy_command_list).
 void ForgetUpscalerCommandListState(reshade::api::command_list* cmd_list) {
   last_uberpost_draws.erase(cmd_list);
-  pending_upscaler_copies.erase(cmd_list);
+  last_upscaler_copies.erase(cmd_list);
 }
 
 uint64_t GetSingleRenderTargetOriginal(reshade::api::command_list* cmd_list) {
@@ -346,12 +346,22 @@ uint64_t GetSingleRenderTargetOriginal(reshade::api::command_list* cmd_list) {
   return renodx::utils::resource::GetResourceFromView(cmd_list->get_device(), render_targets[0]).handle;
 }
 
-std::optional<std::pair<uint32_t, uint32_t>> GetSingleRenderTargetSize(reshade::api::command_list* cmd_list) {
-  const auto& render_targets = renodx::utils::swapchain::GetRenderTargets(cmd_list);
-  if (render_targets.size() != 1u || render_targets[0].handle == 0u) return std::nullopt;
-  auto* device = cmd_list->get_device();
-  const auto desc = device->get_resource_desc(device->get_resource_from_view(render_targets[0]));
-  return std::pair{desc.texture.width, desc.texture.height};
+bool IsColorTargetFormat(reshade::api::format format) {
+  switch (format) {
+    case reshade::api::format::r8g8b8a8_typeless:
+    case reshade::api::format::r8g8b8a8_unorm:
+    case reshade::api::format::r8g8b8a8_unorm_srgb:
+    case reshade::api::format::b8g8r8a8_typeless:
+    case reshade::api::format::b8g8r8a8_unorm:
+    case reshade::api::format::b8g8r8a8_unorm_srgb:
+    case reshade::api::format::r10g10b10a2_typeless:
+    case reshade::api::format::r10g10b10a2_unorm:
+    case reshade::api::format::r16g16b16a16_typeless:
+    case reshade::api::format::r16g16b16a16_float:
+      return true;
+    default:
+      return false;
+  }
 }
 
 // Pushes a stack copy of shader_injection with custom_screen_width = -1 (the per-draw AP1 upscaler sentinel) and
@@ -446,23 +456,33 @@ bool OnUpscalerWriterReplace(reshade::api::command_list* cmd_list) {
   return encoded_target != 0u && GetSingleRenderTargetOriginal(cmd_list) == encoded_target;
 }
 
-// With frame generation the screen shows a flipped copy of the DLSS/FSR output instead of 0x4990EB8E's result.
-// Only back-buffer draws of 0x4990EB8E (and that paired 0xAA3651BE copy) get RCAS, film grain and AP1 decode;
-// other uses of these generic blits (e.g. FSR FG's R16G16 motion-vector and R32 depth copies) stay vanilla.
+bool IsDisplaySizeColorTarget(const reshade::api::resource_desc& desc) {
+  if (!IsColorTargetFormat(desc.texture.format)) return false;
+  const std::shared_lock lock(renodx::utils::mutex::global_mutex);
+  return shader_injection.custom_screen_width > 0.f
+         && shader_injection.custom_screen_height > 0.f
+         && desc.texture.width == static_cast<uint32_t>(shader_injection.custom_screen_width)
+         && desc.texture.height == static_cast<uint32_t>(shader_injection.custom_screen_height);
+}
+
+// With frame generation the screen shows a flipped copy of the DLSS/FSR output instead of 0x4990EB8E's result,
+// and blurred menus and photo-mode previews draw 0x4990EB8E into display-size RGBA temp buffers. Only those
+// colour targets (and paired display-size RGBA 0xAA3651BE copies) get RCAS, film grain and AP1 decode; other
+// uses of these generic blits (e.g. FSR FG's R16G16 motion-vector and R32 depth copies) stay vanilla.
 bool OnUpscalerCopyReplace(reshade::api::command_list* cmd_list) {
   const uint64_t target_handle = GetSingleRenderTargetOriginal(cmd_list);
   if (target_handle == 0u) return false;
-  if (!renodx::utils::swapchain::HasBackBufferRenderTarget(cmd_list)
-      && !zzz::ffx::IsFrameGenerationBuffer({target_handle})) {
-    return false;
-  }
+  const auto target_desc = cmd_list->get_device()->get_resource_desc({target_handle});
+  const bool is_screen_color_target = renodx::utils::swapchain::HasBackBufferRenderTarget(cmd_list)
+                                      || zzz::ffx::IsFrameGenerationBuffer({target_handle})
+                                      || IsDisplaySizeColorTarget(target_desc);
+  if (!is_screen_color_target) return false;
   uint64_t uberpost_target = 0u;
   bool encoded = false;
-  last_uberpost_draws.erase_if(cmd_list, [&](const auto& entry) {
+  last_uberpost_draws.if_contains(cmd_list, [&](const auto& entry) {
     const auto& [list, draw] = entry;
     uberpost_target = draw.target;
     encoded = draw.encoded;
-    return true;
   });
   if (uberpost_target != 0u) {
     // Destroyed inputs are cleared (OnDestroyResource), so another non-zero value is a live texture.
@@ -475,16 +495,19 @@ bool OnUpscalerCopyReplace(reshade::api::command_list* cmd_list) {
     }
     upscaler_input.store(uberpost_target, std::memory_order_relaxed);
   }
-  const auto size = GetSingleRenderTargetSize(cmd_list).value_or(std::pair{0u, 0u});
-  pending_upscaler_copies.insert_or_assign(
+  last_upscaler_copies.insert_or_assign(
       cmd_list,
-      PendingUpscalerCopy{.width = size.first, .height = size.second, .encoded = encoded});
+      LastUpscalerCopy{
+          .width = target_desc.texture.width,
+          .height = target_desc.texture.height,
+          .encoded = encoded,
+      });
   return true;
 }
 
 bool OnUpscalerCopyInject(reshade::api::command_list* cmd_list) {
   bool encoded = false;
-  pending_upscaler_copies.if_contains(cmd_list, [&](const auto& entry) {
+  last_upscaler_copies.if_contains(cmd_list, [&](const auto& entry) {
     const auto& [list, copy] = entry;
     encoded = copy.encoded;
   });
@@ -493,25 +516,28 @@ bool OnUpscalerCopyInject(reshade::api::command_list* cmd_list) {
 }
 
 bool OnFrameGenerationCopyReplace(reshade::api::command_list* cmd_list) {
-  const auto target_size = GetSingleRenderTargetSize(cmd_list);
-  if (!target_size.has_value()) return false;
+  const uint64_t target_handle = GetSingleRenderTargetOriginal(cmd_list);
+  if (target_handle == 0u) return false;
+  const auto target_desc = cmd_list->get_device()->get_resource_desc({target_handle});
+  if (!IsColorTargetFormat(target_desc.texture.format)) return false;
   bool matches = false;
-  pending_upscaler_copies.if_contains(cmd_list, [&](const auto& entry) {
+  last_upscaler_copies.if_contains(cmd_list, [&](const auto& entry) {
     const auto& [list, copy] = entry;
-    matches = copy.width != 0u && copy.width == target_size->first && copy.height == target_size->second;
+    matches = copy.width == target_desc.texture.width && copy.height == target_desc.texture.height;
   });
   return matches;
 }
 
-bool OnFrameGenerationCopyInject(reshade::api::command_list* cmd_list) {
-  bool encoded = false;
-  pending_upscaler_copies.erase_if(cmd_list, [&](const auto& entry) {
-    const auto& [list, copy] = entry;
-    encoded = copy.encoded;
-    return true;
-  });
-  if (!encoded) return true;
-  return PushUpscalerColorSpaceInjection(cmd_list);
+// Photo capture copies the scene into a display-size RGBA TempBuffer across all AA modes (TAA, DLSS, FSR).
+// OnUpscalerCopyInject sets the AP1 decode flag only when last_upscaler_copies was encoded.
+bool OnPhotoCaptureReplace(reshade::api::command_list* cmd_list) {
+  const uint64_t target_handle = GetSingleRenderTargetOriginal(cmd_list);
+  if (target_handle == 0u) return false;
+  if (renodx::utils::swapchain::HasBackBufferRenderTarget(cmd_list)
+      || zzz::ffx::IsFrameGenerationBuffer({target_handle})) {
+    return false;
+  }
+  return IsDisplaySizeColorTarget(cmd_list->get_device()->get_resource_desc({target_handle}));
 }
 
 // The replacement stays bound after the draw, and Unity can draw with this pipeline again without rebinding it.
@@ -1029,7 +1055,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
                      .crc32 = 0xAA3651BE,
                      .code = __0xAA3651BE,
                      .on_replace = &OnFrameGenerationCopyReplace,
-                     .on_inject = &OnFrameGenerationCopyInject,
+                     .on_inject = &OnUpscalerCopyInject,
                      .on_drawn = &RebindGamePipeline,
                  }},
     {0x3798DA02, {
@@ -1037,6 +1063,13 @@ renodx::mods::shader::CustomShaders custom_shaders = {
                      .code = __0x3798DA02,
                      .on_replace = &OnUpscalerWriterReplace,
                      .on_inject = [](reshade::api::command_list*) { return false; },
+                     .on_drawn = &RebindGamePipeline,
+                 }},
+    {0xF1F5DD47, {
+                     .crc32 = 0xF1F5DD47,
+                     .code = __0xF1F5DD47,
+                     .on_replace = &OnPhotoCaptureReplace,
+                     .on_inject = &OnUpscalerCopyInject,
                      .on_drawn = &RebindGamePipeline,
                  }},
     {0x75D37B40, {
@@ -1612,7 +1645,7 @@ void OnDestroyResource(reshade::api::device* device, reshade::api::resource reso
 void OnDestroyDevice(reshade::api::device* device) {
   upscaler_input.store(0u, std::memory_order_relaxed);
   last_uberpost_draws.clear();
-  pending_upscaler_copies.clear();
+  last_upscaler_copies.clear();
   DestroyUiLayers(device);
   DestroyDx11SceneCopy(device);
 }
