@@ -58,10 +58,12 @@
 #include "./anti_lag.hpp"
 #include "./common.hpp"
 #include "./fidelityfx.hpp"
+#include "./photomode.hpp"
 #include "./shared.h"
 
 namespace {
 
+using zzz::CopyResourceWithBarriers;
 using zzz::GetModuleFromAddress;
 using zzz::IsEnabled;
 using zzz::IsOptiScalerLoaded;
@@ -549,21 +551,6 @@ void RebindGamePipeline(reshade::api::command_list* cmd_list) {
   if (pipeline.handle != 0u) {
     cmd_list->bind_pipeline(bind.stages, pipeline);
   }
-}
-
-// copy_resource between two resources in the given states; both return to them afterwards.
-void CopyResourceWithBarriers(
-    reshade::api::command_list* cmd_list,
-    reshade::api::resource source,
-    reshade::api::resource_usage source_state,
-    reshade::api::resource dest,
-    reshade::api::resource_usage dest_state) {
-  const reshade::api::resource resources[2] = {source, dest};
-  const reshade::api::resource_usage states[2] = {source_state, dest_state};
-  const reshade::api::resource_usage copy_states[2] = {reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest};
-  cmd_list->barrier(2u, resources, states, copy_states);
-  cmd_list->copy_resource(source, dest);
-  cmd_list->barrier(2u, resources, copy_states, states);
 }
 
 // DX12 without frame generation draws the UI straight onto the scene in the back buffer. For Hide UI and for RCAS
@@ -1895,6 +1882,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::reshade_present>(OnReShadePresent);
       reshade::register_event<reshade::addon_event::reshade_open_overlay>(OnReShadeOpenOverlay);
       zzz::anti_lag::Use(fdw_reason, h_module, optiscaler_loaded);
+      zzz::photomode::Use(fdw_reason);
       {
         int saved_hotkey = 0;
         // ReShade's key state covers virtual-key codes below 256.
@@ -1919,6 +1907,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::reshade_present>(OnReShadePresent);
       reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(OnReShadeOpenOverlay);
       zzz::anti_lag::Use(fdw_reason, h_module, optiscaler_loaded);
+      zzz::photomode::Use(fdw_reason);
       renodx::utils::command_action::Unregister(OnIndirectCommand);
       renodx::utils::command_action::Unregister(SkipOutlineDrawDx11);
       renodx::utils::command_action::Unregister(CopySceneAfterUberpostDx11);

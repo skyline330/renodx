@@ -18,7 +18,7 @@
 
 #include "../../utils/mutex.hpp"
 
-// Helpers shared by addon.cpp, fidelityfx.hpp and anti_lag.hpp.
+// Helpers shared by addon.cpp, fidelityfx.hpp, anti_lag.hpp and photomode.hpp.
 namespace zzz {
 
 // By reference, so the value is read under the lock: the overlay writes settings under it on another thread.
@@ -37,6 +37,21 @@ static reshade::api::resource_desc MakeCopyDesc(const reshade::api::resource_des
       1u,
       reshade::api::memory_heap::gpu_only,
       reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest);
+}
+
+// copy_resource between two resources in the given states; both return to them afterwards.
+static void CopyResourceWithBarriers(
+    reshade::api::command_list* cmd_list,
+    reshade::api::resource source,
+    reshade::api::resource_usage source_state,
+    reshade::api::resource dest,
+    reshade::api::resource_usage dest_state) {
+  const reshade::api::resource resources[2] = {source, dest};
+  const reshade::api::resource_usage states[2] = {source_state, dest_state};
+  const reshade::api::resource_usage copy_states[2] = {reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest};
+  cmd_list->barrier(2u, resources, states, copy_states);
+  cmd_list->copy_resource(source, dest);
+  cmd_list->barrier(2u, resources, copy_states, states);
 }
 
 static HMODULE GetModuleFromAddress(void* address) {
