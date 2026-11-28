@@ -783,7 +783,10 @@ void OnPresent(
 
 // DX11 draws the UI into the uberpost's render target, which the final blit (0x20133A8B) copies to the back buffer
 // and where RCAS and film grain are applied. For Hide UI the scene is copied right after the uberpost, and the blit
-// samples that copy. Menus render their 3D scene into another target, so their blit keeps the UI.
+// samples that copy. Menus render their 3D scene into another target, so their blit keeps the UI. The uberpost's vertex
+// shader (0xA249127B) also draws other targets (LUT builders, blur passes, a smaller second uberpost, the photo
+// capture), so only targets shaped like the blit's source are copied: no copy recreated per frame, and it follows
+// render scale and window size.
 struct Dx11SceneCopy {
   std::shared_mutex mutex;
   // Owns resource and view.
@@ -792,6 +795,10 @@ struct Dx11SceneCopy {
   reshade::api::resource_view view = {0u};
   // The uberpost's target (RenoDX's clone) copied this frame, until the blit reads it.
   reshade::api::resource copied_target = {0u};
+  // Size and format of the texture the last blit into the back buffer read, recorded also while Hide UI is off.
+  uint32_t blit_source_width = 0u;
+  uint32_t blit_source_height = 0u;
+  reshade::api::format blit_source_format = reshade::api::format::unknown;
 };
 Dx11SceneCopy dx11_scene_copy;
 // The blit's own scene view, restored after the draw: Unity skips rebinding views it believes are bound.
@@ -824,6 +831,11 @@ constexpr auto CopySceneAfterUberpostDx11 = []<typename Context>(Context& contex
         const auto target_desc = device->get_resource_desc(target);
 
         const std::unique_lock lock(dx11_scene_copy.mutex);
+        if (target_desc.texture.width != dx11_scene_copy.blit_source_width
+            || target_desc.texture.height != dx11_scene_copy.blit_source_height
+            || target_desc.texture.format != dx11_scene_copy.blit_source_format) {
+          return;
+        }
         if (dx11_scene_copy.device != nullptr && dx11_scene_copy.device != device) return;
         dx11_scene_copy.device = device;
         const auto copy_desc = (dx11_scene_copy.resource.handle != 0u
@@ -868,7 +880,8 @@ constexpr auto CopySceneAfterUberpostDx11 = []<typename Context>(Context& contex
 
 // Swap the final blit's scene view for the copy taken after the uberpost.
 bool OnDx11FinalBlitDraw(reshade::api::command_list* cmd_list) {
-  if (cmd_list->get_device()->get_api() != reshade::api::device_api::d3d11 || !IsEnabled(shader_injection.custom_hide_ui)) return true;
+  auto* device = cmd_list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d11) return true;
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> scene_view;
   context->PSGetShaderResources(0u, 1u, scene_view.GetAddressOf());
@@ -876,9 +889,18 @@ bool OnDx11FinalBlitDraw(reshade::api::command_list* cmd_list) {
   Microsoft::WRL::ComPtr<ID3D11Resource> scene;
   scene_view->GetResource(scene.GetAddressOf());
   const auto source = GetCloneOrSelf({reinterpret_cast<uint64_t>(scene.Get())});
+  // Recorded only from blits into the back buffer, so no other use of this blit sets the shape.
+  const bool to_back_buffer = renodx::utils::swapchain::HasBackBufferRenderTarget(cmd_list);
+  const auto source_desc = (to_back_buffer ? device->get_resource_desc(source) : reshade::api::resource_desc{});
+  const bool hide_ui = IsEnabled(shader_injection.custom_hide_ui);
 
   const std::unique_lock lock(dx11_scene_copy.mutex);
-  if (dx11_scene_copy.copied_target.handle == 0u || source.handle != dx11_scene_copy.copied_target.handle) return true;
+  if (to_back_buffer) {
+    dx11_scene_copy.blit_source_width = source_desc.texture.width;
+    dx11_scene_copy.blit_source_height = source_desc.texture.height;
+    dx11_scene_copy.blit_source_format = source_desc.texture.format;
+  }
+  if (!hide_ui || dx11_scene_copy.copied_target.handle == 0u || source.handle != dx11_scene_copy.copied_target.handle) return true;
   dx11_scene_copy.copied_target = {0u};
   auto* scene_copy_view = reinterpret_cast<ID3D11ShaderResourceView*>(dx11_scene_copy.view.handle);
   context->PSSetShaderResources(0u, 1u, &scene_copy_view);
