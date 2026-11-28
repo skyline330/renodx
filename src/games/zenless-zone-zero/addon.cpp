@@ -530,9 +530,16 @@ bool OnFrameGenerationCopyReplace(reshade::api::command_list* cmd_list) {
   return matches;
 }
 
-// Photo capture copies the scene into a display-size RGBA TempBuffer across all AA modes (TAA, DLSS, FSR).
-// OnUpscalerCopyInject sets the AP1 decode flag only when last_upscaler_copies was encoded.
+// Photo capture (DX12 0xF1F5DD47, DX11 0xCF733AF0) copies the scene into a display-size RGBA TempBuffer across all
+// AA modes (TAA, DLSS, FSR). On DX12, OnUpscalerCopyInject sets the AP1 decode flag only when last_upscaler_copies was
+// encoded.
 bool OnPhotoCaptureReplace(reshade::api::command_list* cmd_list) {
+  // DX11's photo blit shares its bytecode with Hidden/VolumetricFogBlit (VS 0x4F044ACA, every frame); Gaussian Blur's
+  // vertex shader marks the photo capture.
+  if (cmd_list->get_device()->get_api() == reshade::api::device_api::d3d11
+      && renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::vertex_shader) != 0xA249127Bu) {
+    return false;
+  }
   const uint64_t target_handle = GetSingleRenderTargetOriginal(cmd_list);
   if (target_handle == 0u) return false;
   if (renodx::utils::swapchain::HasBackBufferRenderTarget(cmd_list)
@@ -1057,6 +1064,12 @@ renodx::mods::shader::CustomShaders custom_shaders = {
                      .code = __0xF1F5DD47,
                      .on_replace = &OnPhotoCaptureReplace,
                      .on_inject = &OnUpscalerCopyInject,
+                     .on_drawn = &RebindGamePipeline,
+                 }},
+    {0xCF733AF0, {
+                     .crc32 = 0xCF733AF0,
+                     .code = __0xCF733AF0,
+                     .on_replace = &OnPhotoCaptureReplace,
                      .on_drawn = &RebindGamePipeline,
                  }},
     {0x75D37B40, {

@@ -356,3 +356,17 @@ float3 InvertUberpostIntermediatePass(float3 color) {
 float4 InvertUberpostIntermediatePass(float4 color) {
   return float4(InvertUberpostIntermediatePass(color.rgb), 1.f);
 }
+
+// In-game camera capture (Unity FragForBlitWithNoAlpha: DX12 0xF1F5DD47, DX11 0xCF733AF0): the scene copied into the
+// photo buffer before the polaroid border, stickers and UID are drawn. Undoes the intermediate pass (decoding AP1
+// after an encoded upscaler copy) and, with tone mapping, rolls HDR highlights into SDR, so saved photos and their
+// preview stay consistent across AA modes and Game/UI Brightness ratios while the frame's UI white stays at 1.0.
+float4 PhotoCaptureToSdr(float3 color) {
+  color = InvertUberpostIntermediatePass(color);
+  if (RENODX_TONE_MAP_TYPE > 0.f) {
+    color = renodx::color::gamut::GamutCompressBT709(color);
+    float peak_ratio = max(renodx::math::DivideSafe(RENODX_PEAK_WHITE_NITS, RENODX_DIFFUSE_WHITE_NITS, 1.f), 1.f);
+    color = renodx::tonemap::neutwo::MaxChannel(color, 1.f, peak_ratio);
+  }
+  return float4(saturate(color), 1.f);
+}
