@@ -977,9 +977,13 @@ bool OnReShadeOpenOverlay(reshade::api::effect_runtime* runtime, bool open, resh
   return false;
 }
 
-// Unity UI-Default: replaced only to drop the pillarbox bars, so vanilla runs while the setting is off.
+// Unity UI-Default: replaced only to drop the pillarbox bars, so vanilla runs while the setting is off. Only on
+// screen-size targets: the shader tests positions against the screen size, and UI/Default also draws elsewhere (the
+// in-game photo card).
 bool OnBlackBarsReplace(reshade::api::command_list* cmd_list) {
-  return IsEnabled(remove_black_bars);
+  if (!IsEnabled(remove_black_bars)) return false;
+  const uint64_t target_handle = GetSingleRenderTargetOriginal(cmd_list);
+  return target_handle != 0u && IsDisplaySizeColorTarget(cmd_list->get_device()->get_resource_desc({target_handle}));
 }
 
 // Agent shaders with the close-camera dither (d3d12/ and d3d11/characterfade/), replaced while the fade is removed.
