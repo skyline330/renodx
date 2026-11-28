@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -13,8 +14,10 @@
 #include <unordered_map>
 #include <utility>
 
+#include <d3d11.h>
 #include <d3d12.h>
 #include <windows.h>
+#include <wrl/client.h>
 
 #include <include/reshade.hpp>
 
@@ -25,11 +28,15 @@
 #include "../../utils/resource.hpp"
 #include "./common.hpp"
 
-// In-game camera saves (D3D12): Unity renders the photo card into an R8G8B8A8_TYPELESS texture and reads it back
-// with copy_texture_to_buffer. RenoDX draws into the texture's FP16 clone, so the 8-bit original stays empty, and
-// RenoDX's own readback redirect is Vulkan-only. At the readback this copies the clone into a private texture and
-// skips Unity's copy; when Unity closes that command list, after its last command, it converts the copy to sRGB
-// and does the readback from it. A draw there needs no state restore: nothing of the game's follows on the list.
+// In-game camera saves: Unity renders the photo card into an R8G8B8A8_TYPELESS texture, which RenoDX clones to FP16
+// and draws into, so the 8-bit original stays empty.
+// D3D12: Unity reads the card back with copy_texture_to_buffer, and RenoDX's readback redirect is Vulkan-only. At the
+// readback this copies the clone into a private texture and skips Unity's copy; when Unity closes that command list,
+// after its last command, it converts the copy to sRGB and does the readback from it. A draw there needs no state
+// restore: nothing of the game's follows on the list.
+// D3D11: Unity copies the card into a CPU-readable texture; RenoDX redirects the source to the clone and then skips
+// the copy (FP16 into 8-bit). At that copy this draws the clone into the card's own 8-bit texture on the native context
+// and issues Unity's copy itself, with Unity's arguments.
 namespace zzz::photomode {
 
 // Private textures for one card size.
@@ -74,6 +81,24 @@ static void DestroyBlit(reshade::api::device* device, Blit* blit) {
   *blit = {};
 }
 
+// The card's FP16 clone, if the source is a cloned RGBA8 texture whose clone has the one-mip, single-sample 2D shape
+// the conversion needs.
+static bool GetCardClone(
+    reshade::api::resource source, reshade::api::resource* clone, reshade::api::resource_desc* clone_desc) {
+  renodx::utils::resource::GetResourceInfo(source, [&](const renodx::utils::resource::ResourceInfo& info) {
+    if (info.destroyed || info.is_clone || !info.clone_enabled || info.clone.handle == 0u) return;
+    if (info.desc.texture.format != reshade::api::format::r8g8b8a8_typeless) return;
+    *clone = info.clone;
+    *clone_desc = info.clone_desc;
+  });
+  return clone->handle != 0u
+         && clone_desc->type == reshade::api::resource_type::texture_2d
+         && clone_desc->texture.levels == 1u
+         && clone_desc->texture.depth_or_layers == 1u
+         && clone_desc->texture.samples == 1u
+         && clone_desc->texture.format == reshade::api::format::r16g16b16a16_float;
+}
+
 static bool OnCopyTextureToBuffer(
     reshade::api::command_list* cmd_list,
     reshade::api::resource source,
@@ -88,21 +113,8 @@ static bool OnCopyTextureToBuffer(
 
   reshade::api::resource clone = {0u};
   reshade::api::resource_desc clone_desc = {};
-  renodx::utils::resource::GetResourceInfo(source, [&](const renodx::utils::resource::ResourceInfo& info) {
-    if (info.destroyed || info.is_clone || !info.clone_enabled || info.clone.handle == 0u) return;
-    if (info.desc.texture.format != reshade::api::format::r8g8b8a8_typeless) return;
-    clone = info.clone;
-    clone_desc = info.clone_desc;
-  });
-  if (clone.handle == 0u) return false;
   // The snapshot is a one-mip, single-sample FP16 2D texture, and copy_resource needs identical shapes.
-  if (clone_desc.type != reshade::api::resource_type::texture_2d
-      || clone_desc.texture.levels != 1u
-      || clone_desc.texture.depth_or_layers != 1u
-      || clone_desc.texture.samples != 1u
-      || clone_desc.texture.format != reshade::api::format::r16g16b16a16_float) {
-    return false;
-  }
+  if (!GetCardClone(source, &clone, &clone_desc)) return false;
   // The conversion is a draw, which copy and compute lists can't record.
   auto* native_list = reinterpret_cast<ID3D12CommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
   if (native_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
@@ -155,7 +167,7 @@ static bool OnCopyTextureToBuffer(
     created.pass.shader_resource_slots.view_descs = {
         reshade::api::resource_view_desc(reshade::api::format::r16g16b16a16_float)};
     created.pass.pipeline_subobjects.vertex_shader = __swap_chain_proxy_vertex_shader_dx12;
-    created.pass.pipeline_subobjects.pixel_shader = __screenshot_blit_pixel_shader;
+    created.pass.pipeline_subobjects.pixel_shader = __screenshot_blit_pixel_shader_dx12;
     created.pass.revert_state_after_render = false;
     created.pass.use_render_pass = false;
     DestroyBlit(device, &blit_state.retired);
@@ -179,6 +191,197 @@ static bool OnCopyTextureToBuffer(
           .box = (source_box != nullptr ? std::optional(*source_box) : std::nullopt),
       });
   pending_count.store(static_cast<uint32_t>(blit_state.pending.size()));
+  return true;
+}
+
+// The conversion's shaders, created on the native device so neither ReShade nor RenoDX tracks them.
+struct Dx11Blit {
+  ID3D11Device* device = nullptr;
+  Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
+  Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader;
+};
+
+static std::mutex dx11_mutex;
+static Dx11Blit dx11_blit;
+
+struct Dx11State {
+  std::array<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> render_targets;
+  UINT render_target_count = 0u;  // Up to the last bound one: bound UAVs start after it.
+  Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth_stencil;
+  Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
+  Microsoft::WRL::ComPtr<ID3D11HullShader> hull_shader;
+  Microsoft::WRL::ComPtr<ID3D11DomainShader> domain_shader;
+  Microsoft::WRL::ComPtr<ID3D11GeometryShader> geometry_shader;
+  Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pixel_resource;
+  Microsoft::WRL::ComPtr<ID3D11InputLayout> input_layout;
+  D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer;
+  std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports = {};
+  UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+  Microsoft::WRL::ComPtr<ID3D11BlendState> blend;
+  std::array<FLOAT, 4> blend_factor = {};
+  UINT sample_mask = 0u;
+  Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depth_stencil_state;
+  UINT stencil_ref = 0u;
+
+  explicit Dx11State(ID3D11DeviceContext* context) {
+    std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> views = {};
+    context->OMGetRenderTargets(static_cast<UINT>(views.size()), views.data(), depth_stencil.GetAddressOf());
+    for (UINT index = 0; index < views.size(); ++index) {
+      render_targets[index].Attach(views[index]);
+      if (views[index] != nullptr) {
+        render_target_count = index + 1u;
+      }
+    }
+    context->VSGetShader(vertex_shader.GetAddressOf(), nullptr, nullptr);
+    context->HSGetShader(hull_shader.GetAddressOf(), nullptr, nullptr);
+    context->DSGetShader(domain_shader.GetAddressOf(), nullptr, nullptr);
+    context->GSGetShader(geometry_shader.GetAddressOf(), nullptr, nullptr);
+    context->PSGetShader(pixel_shader.GetAddressOf(), nullptr, nullptr);
+    context->PSGetShaderResources(0u, 1u, pixel_resource.GetAddressOf());
+    context->IAGetInputLayout(input_layout.GetAddressOf());
+    context->IAGetPrimitiveTopology(&topology);
+    context->RSGetState(rasterizer.GetAddressOf());
+    context->RSGetViewports(&viewport_count, viewports.data());
+    context->OMGetBlendState(blend.GetAddressOf(), blend_factor.data(), &sample_mask);
+    context->OMGetDepthStencilState(depth_stencil_state.GetAddressOf(), &stencil_ref);
+  }
+
+  // The pixel shader's view goes back first: the clone may be one of the render targets restored after it.
+  void Restore(ID3D11DeviceContext* context) {
+    context->PSSetShaderResources(0u, 1u, pixel_resource.GetAddressOf());
+    std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> views = {};
+    for (size_t index = 0; index < views.size(); ++index) {
+      views[index] = render_targets[index].Get();
+    }
+    context->OMSetRenderTargetsAndUnorderedAccessViews(
+        render_target_count, views.data(), depth_stencil.Get(), D3D11_KEEP_UNORDERED_ACCESS_VIEWS, 0u, nullptr, nullptr);
+    context->VSSetShader(vertex_shader.Get(), nullptr, 0u);
+    context->HSSetShader(hull_shader.Get(), nullptr, 0u);
+    context->DSSetShader(domain_shader.Get(), nullptr, 0u);
+    context->GSSetShader(geometry_shader.Get(), nullptr, 0u);
+    context->PSSetShader(pixel_shader.Get(), nullptr, 0u);
+    context->IASetInputLayout(input_layout.Get());
+    context->IASetPrimitiveTopology(topology);
+    context->RSSetState(rasterizer.Get());
+    context->RSSetViewports(viewport_count, viewports.data());
+    context->OMSetBlendState(blend.Get(), blend_factor.data(), sample_mask);
+    context->OMSetDepthStencilState(depth_stencil_state.Get(), stencil_ref);
+  }
+};
+
+// At Unity's copy of a card into a CPU-visible texture (its readback), draws the card's FP16 clone into the card's own
+// 8-bit texture, which RenoDX leaves empty. Returns whether it did; the caller then issues Unity's copy itself, past
+// RenoDX's redirect to the clone.
+static bool ConvertDx11Card(reshade::api::command_list* cmd_list, reshade::api::resource source, reshade::api::resource dest) {
+  auto* device = cmd_list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d11) return false;
+  // Staging textures (gpu_to_cpu when read-only, cpu_only when also writable): this rules out the per-frame copies
+  // before any lookup.
+  const auto dest_heap = device->get_resource_desc(dest).heap;
+  if (dest_heap != reshade::api::memory_heap::gpu_to_cpu && dest_heap != reshade::api::memory_heap::cpu_only) return false;
+  reshade::api::resource clone = {0u};
+  reshade::api::resource_desc clone_desc = {};
+  if (!GetCardClone(source, &clone, &clone_desc)) return false;
+
+  auto* native_device = reinterpret_cast<ID3D11Device*>(device->get_native());
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+  const auto log_failure = [] {
+    static std::atomic_flag logged;
+    if (!logged.test_and_set()) {
+      renodx::utils::log::w("Photo readback (DX11): could not convert the card; the photo stays blank.");
+    }
+  };
+  const std::scoped_lock lock(dx11_mutex);
+  if (dx11_blit.device != native_device) {
+    dx11_blit = {.device = native_device};
+    if (FAILED(native_device->CreateVertexShader(
+            __swap_chain_proxy_vertex_shader_dx11.data(), __swap_chain_proxy_vertex_shader_dx11.size(), nullptr,
+            dx11_blit.vertex_shader.GetAddressOf()))
+        || FAILED(native_device->CreatePixelShader(
+            __screenshot_blit_pixel_shader_dx11.data(), __screenshot_blit_pixel_shader_dx11.size(), nullptr,
+            dx11_blit.pixel_shader.GetAddressOf()))) {
+      dx11_blit = {};
+      log_failure();
+      return false;
+    }
+  }
+  // The card is R8G8B8A8_TYPELESS; the shader encodes sRGB itself.
+  const D3D11_RENDER_TARGET_VIEW_DESC card_target_desc = {
+      .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D,
+  };
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> card_target;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> clone_view;
+  if (FAILED(native_device->CreateRenderTargetView(
+          reinterpret_cast<ID3D11Resource*>(source.handle), &card_target_desc, card_target.GetAddressOf()))
+      || FAILED(native_device->CreateShaderResourceView(
+          reinterpret_cast<ID3D11Resource*>(clone.handle), nullptr, clone_view.GetAddressOf()))) {
+    log_failure();
+    return false;
+  }
+
+  Dx11State saved(context);
+  // The clone was just drawn to and may still be bound as a render target: bind ours first, or D3D11 drops the view.
+  context->OMSetRenderTargetsAndUnorderedAccessViews(
+      1u, card_target.GetAddressOf(), nullptr, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, 0u, nullptr, nullptr);
+  context->PSSetShaderResources(0u, 1u, clone_view.GetAddressOf());
+  context->VSSetShader(dx11_blit.vertex_shader.Get(), nullptr, 0u);
+  context->HSSetShader(nullptr, nullptr, 0u);
+  context->DSSetShader(nullptr, nullptr, 0u);
+  context->GSSetShader(nullptr, nullptr, 0u);
+  context->PSSetShader(dx11_blit.pixel_shader.Get(), nullptr, 0u);
+  context->IASetInputLayout(nullptr);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->RSSetState(nullptr);
+  const D3D11_VIEWPORT viewport = {
+      .Width = static_cast<FLOAT>(clone_desc.texture.width),
+      .Height = static_cast<FLOAT>(clone_desc.texture.height),
+      .MaxDepth = 1.f,
+  };
+  context->RSSetViewports(1u, &viewport);
+  context->OMSetBlendState(nullptr, nullptr, D3D11_DEFAULT_SAMPLE_MASK);
+  context->OMSetDepthStencilState(nullptr, 0u);
+  context->Draw(3u, 0u);
+  saved.Restore(context);
+
+  static std::atomic_flag converted_logged;
+  if (!converted_logged.test_and_set()) {
+    reshade::log::message(reshade::log::level::info, "Photo readback (DX11): converted the card for its readback.");
+  }
+  return true;
+}
+
+static bool OnCopyResource(reshade::api::command_list* cmd_list, reshade::api::resource source, reshade::api::resource dest) {
+  if (!ConvertDx11Card(cmd_list, source, dest)) return false;
+  reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native())
+      ->CopyResource(reinterpret_cast<ID3D11Resource*>(dest.handle), reinterpret_cast<ID3D11Resource*>(source.handle));
+  return true;
+}
+
+// ReShade passes CopySubresourceRegion's source box as is; a destination box only for a non-zero offset.
+static bool OnCopyTextureRegion(
+    reshade::api::command_list* cmd_list,
+    reshade::api::resource source,
+    uint32_t source_subresource,
+    const reshade::api::subresource_box* source_box,
+    reshade::api::resource dest,
+    uint32_t dest_subresource,
+    const reshade::api::subresource_box* dest_box,
+    reshade::api::filter_mode /*filter*/) {
+  if (source_subresource != 0u || !ConvertDx11Card(cmd_list, source, dest)) return false;
+  static_assert(sizeof(D3D11_BOX) == sizeof(reshade::api::subresource_box));
+  reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native())
+      ->CopySubresourceRegion(
+          reinterpret_cast<ID3D11Resource*>(dest.handle),
+          dest_subresource,
+          dest_box != nullptr ? dest_box->left : 0u,
+          dest_box != nullptr ? dest_box->top : 0u,
+          dest_box != nullptr ? dest_box->front : 0u,
+          reinterpret_cast<ID3D11Resource*>(source.handle),
+          source_subresource,
+          reinterpret_cast<const D3D11_BOX*>(source_box));
   return true;
 }
 
@@ -221,6 +424,12 @@ static void OnResetOrDestroyCommandList(reshade::api::command_list* cmd_list) {
 }
 
 static void OnDestroyDevice(reshade::api::device* device) {
+  {
+    const std::scoped_lock lock(dx11_mutex);
+    if (dx11_blit.device != nullptr && reinterpret_cast<uint64_t>(dx11_blit.device) == device->get_native()) {
+      dx11_blit = {};
+    }
+  }
   const std::unique_lock lock(blit_state.mutex);
   if (device != blit_state.device) return;
   DestroyBlit(device, &blit_state.current);
@@ -234,6 +443,10 @@ static void Use(DWORD fdw_reason) {
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
       reshade::register_event<reshade::addon_event::copy_texture_to_buffer>(OnCopyTextureToBuffer);
+      // Ahead of RenoDX's copy redirect (mods::swapchain::Use). ReShade calls every handler, so RenoDX still runs
+      // after a converted readback; it no longer writes Unity's staging texture.
+      reshade::register_event<reshade::addon_event::copy_resource>(OnCopyResource);
+      reshade::register_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
       reshade::register_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
       reshade::register_event<reshade::addon_event::reset_command_list>(OnResetOrDestroyCommandList);
       reshade::register_event<reshade::addon_event::destroy_command_list>(OnResetOrDestroyCommandList);
@@ -241,6 +454,8 @@ static void Use(DWORD fdw_reason) {
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::copy_texture_to_buffer>(OnCopyTextureToBuffer);
+      reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyResource);
+      reshade::unregister_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
       reshade::unregister_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
       reshade::unregister_event<reshade::addon_event::reset_command_list>(OnResetOrDestroyCommandList);
       reshade::unregister_event<reshade::addon_event::destroy_command_list>(OnResetOrDestroyCommandList);
