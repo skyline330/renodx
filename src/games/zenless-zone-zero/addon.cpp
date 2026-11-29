@@ -39,6 +39,7 @@
 #include "../../mods/swapchain.hpp"
 #include "../../utils/command_action.hpp"
 #include "../../utils/data.hpp"
+#include "../../utils/detour.hpp"
 #include "../../utils/directx.hpp"
 #include "../../utils/dlss_hook.hpp"
 #include "../../utils/log.hpp"
@@ -239,8 +240,52 @@ void GuardStreamlineUnwrap(uint64_t native, size_t index) {
   reshade::log::message(reshade::log::level::info, "Guarding Streamline unwrap behind ReShade.");
 }
 
+// ReLimiter 4.1 and later ask Streamline for the swapchain below its proxy, which here is ReShade's native swapchain.
+// The shared slGetNativeInterface hook expects the game's ReShade swapchain: it answers with a wrapper around the input
+// and drops Streamline's referenced answer. The tool then hooks a Present nobody calls and retries every second, and
+// the leaked references keep the swapchain alive, so recreating it (frame generation on or off) fails with
+// E_ACCESSDENIED. Swapchains that aren't ReShade's get Streamline's own answer; everything else goes to the shared hook.
+decltype(&slGetNativeInterface) shared_get_native_interface = nullptr;
+
+sl::Result OnGetNativeInterface(void* proxy_interface, void** base_interface) {
+  auto* unknown = static_cast<IUnknown*>(proxy_interface);
+  IDXGISwapChain* swapchain = nullptr;
+  if (unknown != nullptr && SUCCEEDED(unknown->QueryInterface(&swapchain))) {
+    swapchain->Release();
+    renodx::utils::directx::ReShadeRetrieveBaseInterface* reshade_base = nullptr;
+    if (FAILED(unknown->QueryInterface(&reshade_base))) {
+      return renodx::utils::streamline::v2::Real_slGetNativeInterface(proxy_interface, base_interface);
+    }
+    reshade_base->Release();
+  }
+  return shared_get_native_interface(proxy_interface, base_interface);
+}
+
+// Detoured on top of the shared hook, which dlss_hook installed at startup, so this one runs first. Skipped when the
+// shared hooks aren't installed (nothing to bypass to).
+void HookGetNativeInterface() {
+  if (renodx::utils::streamline::v2::Real_slGetNativeInterface == nullptr) return;
+  HMODULE interposer = GetModuleHandleW(L"sl.interposer.dll");
+  if (interposer == nullptr) return;
+  shared_get_native_interface =
+      reinterpret_cast<decltype(&slGetNativeInterface)>(GetProcAddress(interposer, "slGetNativeInterface"));
+  if (shared_get_native_interface == nullptr) return;
+  // The detour is permanent; keep this addon loaded.
+  renodx::utils::platform::PinModule(addon_module);
+  try {
+    renodx::utils::detour::Install(
+        std::array{renodx::utils::detour::Function(&shared_get_native_interface, &OnGetNativeInterface)});
+  } catch (const std::exception& e) {
+    shared_get_native_interface = nullptr;
+    renodx::utils::log::w("Could not hook slGetNativeInterface: ", e.what());
+  }
+}
+
 // Registered after the Streamline v2 hooks, so these see objects Streamline has already upgraded.
 void OnInitStreamlineDevice(reshade::api::device* device) {
+  // Once: this runs for every device, D3D11 ones included.
+  static std::once_flag get_native_interface_hooked;
+  std::call_once(get_native_interface_hooked, HookGetNativeInterface);
   GuardStreamlineUnwrap(device->get_native(), 0);
   if (!optiscaler_loaded || streamline_query_interfaces[3].load(std::memory_order_acquire) != nullptr) return;
 
