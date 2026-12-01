@@ -500,7 +500,7 @@ float4 main(
     _256 = 0.0f;
     _257 = 0.0f;
   }
-  if (UberPostBaseCBuffer_384.w > 0.5f) {
+  if (UberPostBaseCBuffer_384.w > 0.5f && CUSTOM_CHROMATIC_ABERRATION > 0.f) {
     _265 = (_89 - UberPostBaseCBuffer_384.x) + -0.5f;
     _267 = (_90 - UberPostBaseCBuffer_384.y) + -0.5f;
     _271 = dot(float2(_265, _267), float2(_265, _267)) * -0.3333333432674408f;
@@ -509,8 +509,8 @@ float4 main(
     _277 = rsqrt(dot(float3(_273, _275, 9.999999747378752e-05f), float3(_273, _275, 9.999999747378752e-05f)));
     _284 = UberPostBaseCBuffer_192.z * 0.9428090453147888f;
     _289 = exp2(log2(sqrt((_273 * _273) + (_275 * _275)) / _284) * UberPostBaseCBuffer_384.z);
-    _291 = ((_273 * _277) * _284) * _289;
-    _293 = ((_275 * _277) * _284) * _289;
+    _291 = ((_273 * _277) * _284) * _289 * CUSTOM_CHROMATIC_ABERRATION;
+    _293 = ((_275 * _277) * _284) * _289 * CUSTOM_CHROMATIC_ABERRATION;
     _300 = (_252 + TEXCOORD.x) + (_291 * UberPostBaseCBuffer_400.w);
     _301 = (_253 + TEXCOORD.y) + (_293 * UberPostBaseCBuffer_400.w);
     _304 = !(UberPostBaseCBuffer_080.w == 0.0f);
