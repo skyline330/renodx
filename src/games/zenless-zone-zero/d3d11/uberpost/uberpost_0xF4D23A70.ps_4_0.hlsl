@@ -574,7 +574,7 @@ void main(
     r7.xyz = r7.xyz * r1.yzw;
   }
 
-  r7.yzw = ApplyOutputToneMap(r7.yzw, v1.xy);
+  r7.xyz = ApplyOutputToneMap(r7.xyz, v1.xy);
 
   r0.x = cmp(0 < cb1[13].x);
   if (r0.x != 0) {

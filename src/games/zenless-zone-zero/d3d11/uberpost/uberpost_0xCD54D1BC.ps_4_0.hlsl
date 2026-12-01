@@ -462,7 +462,7 @@ void main(
   }
 
   if (RENODX_TONE_MAP_TYPE > 0) {
-    r0.zxy = UberpostSrgbLutSample(r3.xyz, cb1[0], t2, s0_s);
+    r0.xyz = UberpostSrgbLutSample(r3.yzx, cb1[0], t2, s0_s);
   } else {
     r3.xyz = saturate(r3.xyz);
     r0.xyz = float3(12.9200001, 12.9200001, 12.9200001) * r3.xyz;

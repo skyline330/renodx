@@ -18,7 +18,8 @@ static inline float3 AutoHDRVideo(float3 sdr_video) {
 // RCAS - Robust Contrast Adaptive Sharpening
 float3 ApplyRCAS(
     float3 center_color, float2 tex_coord,
-    Texture2D<float4> SamplerFrameBuffer_TEX, SamplerState SamplerFrameBuffer_SMP_s) {
+    Texture2D<float4> SamplerFrameBuffer_TEX, SamplerState SamplerFrameBuffer_SMP_s,
+    bool ap1_input = false) {
   if (CUSTOM_RCAS == 0.f) return center_color;  // Skip sharpening if amount is zero
 
 #define ENABLE_NOISE_REMOVAL           1u  // Always good to be enabled
@@ -54,13 +55,16 @@ float3 ApplyRCAS(
 
   // Immediate constants for peak range.
   static const float2 peakC = float2(1.f, -4.f);
+  // Exact D65 luminance of Bradford-adapted AP1 (y::from::AP1 uses D60 weights).
+  static const float3 AP1_D65_LUMA = mul(renodx::color::BT709_TO_XYZ_MAT[1].rgb, renodx::color::AP1_TO_BT709_MAT);
+  float3 luma_weights = ap1_input ? AP1_D65_LUMA : renodx::color::BT709_TO_XYZ_MAT[1].rgb;
 
   // Calculate luminance of center and neighbors
-  float bLum = renodx::color::y::from::BT709(b);
-  float dLum = renodx::color::y::from::BT709(d);
-  float eLum = renodx::color::y::from::BT709(e);
-  float fLum = renodx::color::y::from::BT709(f);
-  float hLum = renodx::color::y::from::BT709(h);
+  float bLum = dot(b, luma_weights);
+  float dLum = dot(d, luma_weights);
+  float eLum = dot(e, luma_weights);
+  float fLum = dot(f, luma_weights);
+  float hLum = dot(h, luma_weights);
 
   // Min and max of ring.
   float min4Lum = renodx::math::Min(bLum, dLum, fLum, hLum);
@@ -327,4 +331,42 @@ float3 ApplyOutputToneMap(float3 untonemapped_bt709, float2 texcoord) {
     }
   }
   return output_color;
+}
+
+float3 UberpostIntermediatePass(float3 color) {
+  renodx::draw::Config config = renodx::draw::BuildConfig();
+  if (RENODX_UPSCALER_COLOR_SPACE_ENCODED) {
+    config.intermediate_color_space = renodx::color::convert::COLOR_SPACE_AP1;
+  }
+  return renodx::draw::RenderIntermediatePass(color, config);
+}
+
+// For VR training's effect pass (d3d12/vreffect/), which reads the uberpost's output: decodes AP1 when that uberpost
+// encoded (flagged per draw), the exact inverse. On an R11G11B10 buffer the effect also gets the wide-gamut negatives
+// the format would clip unencoded; the effect shaders' log2 calls on colour take abs(), so that is safe.
+float3 InvertUberpostIntermediatePass(float3 color) {
+  renodx::draw::Config config = renodx::draw::BuildConfig();
+  if (RENODX_UPSCALER_COLOR_SPACE_ENCODED) {
+    config.intermediate_color_space = renodx::color::convert::COLOR_SPACE_AP1;
+  }
+  return renodx::draw::InvertIntermediatePass(color, config);
+}
+
+// Alpha 1, like renodx::draw::InvertIntermediatePass(float4).
+float4 InvertUberpostIntermediatePass(float4 color) {
+  return float4(InvertUberpostIntermediatePass(color.rgb), 1.f);
+}
+
+// In-game camera capture (Unity FragForBlitWithNoAlpha: DX12 0xF1F5DD47, DX11 0xCF733AF0): the scene copied into the
+// photo buffer before the polaroid border, stickers and UID are drawn. Undoes the intermediate pass (decoding AP1
+// after an encoded upscaler copy) and, with tone mapping, rolls HDR highlights into SDR, so saved photos and their
+// preview stay consistent across AA modes and Game/UI Brightness ratios while the frame's UI white stays at 1.0.
+float4 PhotoCaptureToSdr(float3 color) {
+  color = InvertUberpostIntermediatePass(color);
+  if (RENODX_TONE_MAP_TYPE > 0.f) {
+    color = renodx::color::gamut::GamutCompressBT709(color);
+    float peak_ratio = max(renodx::math::DivideSafe(RENODX_PEAK_WHITE_NITS, RENODX_DIFFUSE_WHITE_NITS, 1.f), 1.f);
+    color = renodx::tonemap::neutwo::MaxChannel(color, 1.f, peak_ratio);
+  }
+  return float4(saturate(color), 1.f);
 }

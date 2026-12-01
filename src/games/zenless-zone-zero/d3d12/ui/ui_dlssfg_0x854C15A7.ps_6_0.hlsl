@@ -19,7 +19,7 @@ float4 main(
   float _10 = 1.0f - TEXCOORD.y;
   float4 _15 = t0.SampleLevel(s0, float2(TEXCOORD.x, select((cb0_171x > 0.5f), _10, TEXCOORD.y)), 0.0f);
   float4 _20 = t1.SampleLevel(s0, float2(TEXCOORD.x, select((cb0_171y > 0.5f), _10, TEXCOORD.y)), 0.0f);
-  float _25 = 1.0f - _15.w;
+  float _25 = 1.0f - saturate(_15.w);
 
   SV_Target.x = ((_20.x * _25) + _15.x);
   SV_Target.y = ((_20.y * _25) + _15.y);

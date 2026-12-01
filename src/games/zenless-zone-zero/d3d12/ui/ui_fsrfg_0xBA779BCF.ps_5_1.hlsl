@@ -11,6 +11,6 @@ float4 main(float4 SV_Position: SV_Position) : SV_Target {
   float4 scene = r_currBB.Load(position);
   float4 ui = r_uiTexture.Load(position);
 
-  scene.rgb = scene.rgb * (1.f - ui.a) + ui.rgb;
+  scene.rgb = scene.rgb * (1.f - saturate(ui.a)) + ui.rgb;
   return scene;
 }

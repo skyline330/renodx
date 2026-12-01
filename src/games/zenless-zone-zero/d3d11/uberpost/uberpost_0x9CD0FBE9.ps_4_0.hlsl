@@ -260,8 +260,8 @@ void main(
   }
 
   if (RENODX_TONE_MAP_TYPE > 0) {
-    r0.zxy = UberpostVRLutSample(r1.xyz, cb1[0], t2, s0_s);
-    r0.zxy = ApplyOutputToneMap(r0.zxy, v0.xy);
+    r0.xyz = UberpostVRLutSample(r1.yzx, cb1[0], t2, s0_s);
+    r0.xyz = ApplyOutputToneMap(r0.xyz, v0.xy);
   } else {
     r1.xyz = saturate(r1.xyz);
     r0.xyz = float3(12.9200001, 12.9200001, 12.9200001) * r1.xyz;

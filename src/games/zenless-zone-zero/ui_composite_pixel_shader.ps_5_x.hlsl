@@ -29,5 +29,5 @@ float4 main(float4 vpos: SV_POSITION, float2 uv: TEXCOORD0) : SV_TARGET {
   if (CUSTOM_HIDE_UI > 0.f) return scene;
 
   float4 ui = t1.SampleLevel(s0, uv, 0.0f);
-  return ui + scene * (1.f - ui.a);
+  return float4(ui.rgb + scene.rgb * (1.f - saturate(ui.a)), scene.a);
 }
