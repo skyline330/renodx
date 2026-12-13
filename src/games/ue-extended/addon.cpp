@@ -207,14 +207,12 @@ renodx::utils::settings::Settings settings = {
           if (value == 47.f) {
             return detected_peak_nits.value_or(1000.f);
           }
-          return value;
-        },
+          return value; },
         .on_change = []() {
           auto* peak_setting = renodx::utils::settings::FindSetting("ToneMapPeakNits");
           if (peak_setting->value > 47.f && peak_setting->value < 48.f) {
             peak_setting->value = (peak_setting->value < 47.5f ? 47.f : 48.f);
-          }
-        },
+          } },
         .is_logarithmic = true,
     },
     new renodx::utils::settings::Setting{
@@ -1056,6 +1054,16 @@ void AddQueensDomainUpgrades() {
       .aspect_ratio_tolerance = 0.01f,
   });
 }
+void AddExodusUpgrades() {
+  // Letterboxed cutscenes
+  renodx::mods::swapchain::swap_chain_upgrade_targets.push_back({
+      .old_format = reshade::api::format::r10g10b10a2_unorm,
+      .new_format = reshade::api::format::r16g16b16a16_float,
+      .use_resource_view_cloning = true,
+      .aspect_ratio = 1920.f / 818.f,
+      .aspect_ratio_tolerance = 0.1f,
+  });
+}
 
 void AddGamePatches() {
   auto process_path = renodx::utils::platform::GetCurrentProcessPath();
@@ -1072,6 +1080,8 @@ void AddGamePatches() {
     AddMixtapeUpgrades();
   } else if (product_name == "Queens Domain") {
     AddQueensDomainUpgrades();
+  } else if (product_name == "EXODUS Demo") {
+    AddExodusUpgrades();
   } else {
     return;
   }
@@ -1378,6 +1388,18 @@ const std::unordered_map<std::string, GameSettings> GAME_SETTINGS = {
             {},
             {
                 0xB696D110,  // Post-tonemap material with grading LUT
+            },
+        },
+    },
+    {
+        "EXODUS Demo",
+        GameSettings{
+            {
+                {"Upgrade_R10G10B10A2_UNORM", UPGRADE_TYPE_OUTPUT_SIZE},
+            },
+            {},
+            {
+                0xFBE0C59D,  // Bink2 cutscene YCbCr -> PQ
             },
         },
     },
@@ -1728,19 +1750,6 @@ const std::unordered_map<std::string, GameSettings> GAME_SETTINGS = {
             {"OverrideBlackClip", 2.f},
         },
     },
-    {
-        "EXODUS Demo",
-        GameSettings{
-            {
-                {"Set_Path", 0.f},
-            },
-            {},
-            {
-                0xFBE0C59D,  // Bink2 cutscene YCbCr -> PQ
-            },
-        },
-    },
-
 };
 
 auto FindGameSettings(const std::filesystem::path& process_path) {
@@ -2692,7 +2701,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     for (auto* setting : settings) {
       if (setting->key == "UEExtendedDeveloperMode") continue;
       if (setting->key != "ToneMapType" && setting->key != "VanillaToneMapMode"
-              && (setting->key == "ToneMapPeakNits"
+          && (setting->key == "ToneMapPeakNits"
               || setting->key == "SafeLimitWhiteClip"
               || setting->key == "ToneMapGameNits"
               || setting->key == "ToneMapUINits"
