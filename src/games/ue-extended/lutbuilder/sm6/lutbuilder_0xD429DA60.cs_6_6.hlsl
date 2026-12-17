@@ -566,6 +566,9 @@ void main(
   float4 lutweights[2] = { float4(cb0_005x, cb0_005y, cb0_005z, cb0_005w), float4(cb0_006x, 0.f, 0.f, 0.f) };
   cb_config.ue_lutweights = lutweights;
 
+  cb_config.ue_srgb_only = true;
+  cb_config.ue_output_exponent = cb0_040y;
+
   float4 output = ProcessLutbuilder(float3(_756, _758, _760), s0, s1, s2, s3, t0, t1, t2, t3, cb_config, u0[int3((uint)(SV_DispatchThreadID.x), (uint)(SV_DispatchThreadID.y), (uint)(SV_DispatchThreadID.z))], 3u);
   u0[int3((uint)(SV_DispatchThreadID.x), (uint)(SV_DispatchThreadID.y), (uint)(SV_DispatchThreadID.z))] = output;
   return;
