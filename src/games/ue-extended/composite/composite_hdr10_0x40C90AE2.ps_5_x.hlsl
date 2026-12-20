@@ -33,7 +33,7 @@ void main(
   r1.x = cmp(0 < r0.w);
   r1.yzw = t1.Sample(s1_s, v0.xy).xyz;
 
-  float4 scene_color_pq = float4(r1.xyz, 1.f);
+  float4 scene_color_pq = float4(r1.yzw, 1.f);
 
   if (HandleUICompositing(ui_color_gamma, scene_color_pq, o0, v0.xy, t1, s1_s)) {
     return;
